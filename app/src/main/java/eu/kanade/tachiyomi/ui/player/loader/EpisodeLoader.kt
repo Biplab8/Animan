@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.ui.player.loader
 
+import android.content.Context
 import eu.kanade.domain.items.episode.model.toSEpisode
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.Hoster
@@ -7,15 +8,13 @@ import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.animesource.online.ParsedAnimeHttpSource
-import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadManager
 import eu.kanade.tachiyomi.ui.player.controls.components.sheets.HosterState
 import kotlinx.coroutines.CancellationException
+import mihon.app.di.appGraph
 import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.items.episode.model.Episode
 import tachiyomi.source.local.entries.anime.LocalAnimeSource
 import tachiyomi.source.local.io.anime.LocalAnimeSourceFileSystem
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 
 /**
  * Loader used to retrieve the hosters for a given episode.
@@ -29,13 +28,20 @@ class EpisodeLoader {
          * @param episode the episode being parsed.
          * @param anime the anime of the episode.
          * @param source the source of the anime.
+         * @param useCache whether a cached hoster list from a previous call can be reused.
          */
-        suspend fun getHosters(episode: Episode, anime: Anime, source: AnimeSource): List<Hoster> {
-            val isDownloaded = isDownload(episode, anime)
+        suspend fun getHosters(
+            context: Context,
+            episode: Episode,
+            anime: Anime,
+            source: AnimeSource,
+            useCache: Boolean = true,
+        ): List<Hoster> {
+            val isDownloaded = isDownload(context, episode, anime)
             return when {
-                isDownloaded -> getHostersOnDownloaded(episode, anime, source)
-                source is AnimeHttpSource -> getHostersOnHttp(episode, source)
-                source is LocalAnimeSource -> getHostersOnLocal(episode)
+                isDownloaded -> getHostersOnDownloaded(context, episode, anime, source)
+                source is AnimeHttpSource -> getHostersOnHttp(context, episode, source, useCache)
+                source is LocalAnimeSource -> getHostersOnLocal(context, episode)
                 else -> error("source not supported")
             }
         }
@@ -46,8 +52,8 @@ class EpisodeLoader {
          * @param episode the episode being parsed.
          * @param anime the anime of the episode.
          */
-        fun isDownload(episode: Episode, anime: Anime): Boolean {
-            val downloadManager: AnimeDownloadManager = Injekt.get()
+        fun isDownload(context: Context, episode: Episode, anime: Anime): Boolean {
+            val downloadManager = context.applicationContext.appGraph.animeDownloadManager
             return downloadManager.isEpisodeDownloaded(
                 episode.name,
                 episode.scanlator,
@@ -79,12 +85,60 @@ class EpisodeLoader {
         }
 
         /**
+         * Drops the cached hoster and video lists of [episode], so the next load hits the source.
+         */
+        fun invalidateCache(context: Context, episode: Episode, source: AnimeSource) {
+            HosterCache.shared(context).invalidateEpisode(source.id, episode.url)
+        }
+
+        /**
+         * Drops the cached video list of [hoster], e.g. after one of its links failed to play.
+         */
+        fun invalidateCache(context: Context, hoster: Hoster, source: AnimeSource) {
+            HosterCache.shared(context).invalidateVideos(source.id, hoster)
+        }
+
+        /**
          * Returns a list of hosters when the [episode] is online.
          *
          * @param episode the episode being parsed.
          * @param source the online source of the episode.
+         * @param useCache whether a cached hoster list can be reused.
          */
-        private suspend fun getHostersOnHttp(episode: Episode, source: AnimeHttpSource): List<Hoster> {
+        private suspend fun getHostersOnHttp(
+            context: Context,
+            episode: Episode,
+            source: AnimeHttpSource,
+            useCache: Boolean,
+        ): List<Hoster> {
+            val hosterCache = HosterCache.shared(context)
+            val cached = if (useCache) hosterCache.getHosters(source.id, episode.url) else null
+            val hosters = cached ?: fetchHosters(episode, source)
+                .also { hosterCache.putHosters(source.id, episode.url, it, persist = !isIncognito(context, source)) }
+
+            // Applied after the cache so a changed preference takes effect right away.
+            val preferences = context.applicationContext.appGraph.playerPreferences
+            val priority = HosterPriority(preferences.hosterPriority().get(), preferences.disabledHosters().get())
+            return if (hosters.singleOrNull()?.hosterName == Hoster.NO_HOSTER_LIST) {
+                hosters.map { hoster ->
+                    hoster.copy(videoList = hoster.videoList?.let { priority.sortVideosWithoutHosters(it) })
+                }
+            } else {
+                // Disabled hosters become lazy: they are only extracted when tapped in the player.
+                priority.sort(hosters) { it.hosterName }.map { hoster ->
+                    if (priority.isDisabled(hoster.hosterName)) hoster.copy(lazy = true) else hoster
+                }
+            }
+        }
+
+        private suspend fun isIncognito(context: Context, source: AnimeSource): Boolean =
+            context.applicationContext.appGraph.getAnimeIncognitoState.await(source.id)
+
+        fun hasCachedVideos(context: Context, hoster: Hoster, source: AnimeSource): Boolean {
+            return HosterCache.shared(context).getVideos(source.id, hoster) != null
+        }
+
+        private suspend fun fetchHosters(episode: Episode, source: AnimeHttpSource): List<Hoster> {
             // TODO(1.6): Remove else block when dropping support for ext lib <1.6
             return if (checkHasHosters(source)) {
                 source.getHosterList(episode.toSEpisode())
@@ -104,11 +158,12 @@ class EpisodeLoader {
          * @param source the source of the anime.
          */
         private fun getHostersOnDownloaded(
+            context: Context,
             episode: Episode,
             anime: Anime,
             source: AnimeSource,
         ): List<Hoster> {
-            val downloadManager: AnimeDownloadManager = Injekt.get()
+            val downloadManager = context.applicationContext.appGraph.animeDownloadManager
             return try {
                 val video = downloadManager.buildVideo(source, anime, episode)
                 listOf(video).toHosterList()
@@ -123,13 +178,14 @@ class EpisodeLoader {
          * @param episode the episode being parsed.
          */
         private fun getHostersOnLocal(
+            context: Context,
             episode: Episode,
         ): List<Hoster> {
             return try {
                 val episodePath = episode.url.replace('\\', '/')
                 val animeDirName = episodePath.substringBeforeLast('/', "")
                 val episodeName = episodePath.substringAfterLast('/')
-                val storageManager: tachiyomi.domain.storage.service.StorageManager = Injekt.get()
+                val storageManager = context.applicationContext.appGraph.storageManager
                 val fileSystem = LocalAnimeSourceFileSystem(storageManager)
                 val videoFile = when {
                     animeDirName.isBlank() -> fileSystem.getBaseDirectory()?.findFile(episodeName)
@@ -155,11 +211,16 @@ class EpisodeLoader {
          * @param source the source of the anime.
          * @param hoster the hoster.
          */
-        private suspend fun getVideos(source: AnimeSource, hoster: Hoster): List<Video> {
+        private suspend fun getVideos(
+            context: Context,
+            source: AnimeSource,
+            hoster: Hoster,
+            useCache: Boolean,
+        ): List<Video> {
             val videos = when {
                 hoster.videoList != null && source is AnimeHttpSource -> hoster.videoList!!.parseVideoUrls(source)
                 hoster.videoList != null -> hoster.videoList!!
-                source is AnimeHttpSource -> getVideosOnHttp(source, hoster)
+                source is AnimeHttpSource -> getVideosOnHttp(context, source, hoster, useCache)
                 else -> error("source not supported")
             }
 
@@ -175,10 +236,19 @@ class EpisodeLoader {
          *
          * @param source the online source of the episode.
          * @param hoster the hoster.
+         * @param useCache whether a cached video list can be reused.
          */
-        private suspend fun getVideosOnHttp(source: AnimeHttpSource, hoster: Hoster): List<Video> {
+        private suspend fun getVideosOnHttp(
+            context: Context,
+            source: AnimeHttpSource,
+            hoster: Hoster,
+            useCache: Boolean,
+        ): List<Video> {
+            val hosterCache = HosterCache.shared(context)
+            if (useCache) hosterCache.getVideos(source.id, hoster)?.let { return it }
             return source.getVideoList(hoster)
                 .parseVideoUrls(source)
+                .also { hosterCache.putVideos(source.id, hoster, it, persist = !isIncognito(context, source)) }
         }
 
         // TODO(1.6): Remove after ext lib bump
@@ -191,13 +261,23 @@ class EpisodeLoader {
             }
         }
 
-        suspend fun loadHosterVideos(source: AnimeSource, hoster: Hoster, force: Boolean = false): HosterState {
+        /**
+         * Loads the videos of [hoster] into a [HosterState]. Lazy hosters stay [HosterState.Idle]
+         * unless [force] is set; extraction failures become [HosterState.Error].
+         */
+        suspend fun loadHosterVideos(
+            context: Context,
+            source: AnimeSource,
+            hoster: Hoster,
+            force: Boolean = false,
+            useCache: Boolean = true,
+        ): HosterState {
             if (!force && hoster.lazy) {
                 return HosterState.Idle(hoster.hosterName)
             }
 
             return try {
-                val videos = getVideos(source, hoster)
+                val videos = getVideos(context, source, hoster, useCache)
                 HosterState.Ready(hoster.hosterName, videos, List(videos.size) { Video.State.QUEUE })
             } catch (e: Exception) {
                 if (e is CancellationException) {

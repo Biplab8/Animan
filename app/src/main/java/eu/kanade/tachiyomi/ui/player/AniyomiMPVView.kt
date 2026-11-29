@@ -23,6 +23,7 @@ import android.os.Environment
 import android.util.AttributeSet
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.SurfaceHolder
 import animetail.feature.mpvfiles.MpvConfig
 import eu.kanade.tachiyomi.network.NetworkPreferences
 import eu.kanade.tachiyomi.ui.player.controls.components.panels.toColorHexString
@@ -32,21 +33,24 @@ import eu.kanade.tachiyomi.ui.player.settings.DecoderPreferences
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
 import eu.kanade.tachiyomi.ui.player.settings.SubtitleAssOverride
 import eu.kanade.tachiyomi.ui.player.settings.SubtitlePreferences
+import eu.kanade.tachiyomi.ui.player.utils.LanguageTags
+import eu.kanade.tachiyomi.ui.player.utils.applyVideoAspect
 import `is`.xyz.mpv.BaseMPVView
 import `is`.xyz.mpv.KeyMapping
 import `is`.xyz.mpv.MPV
 import logcat.LogPriority
 import logcat.logcat
-import uy.kohesive.injekt.injectLazy
+import mihon.app.di.appGraph
 
 class AniyomiMPVView(context: Context, attributes: AttributeSet?) : BaseMPVView(context, attributes) {
 
-    private val playerPreferences: PlayerPreferences by injectLazy()
-    private val decoderPreferences: DecoderPreferences by injectLazy()
-    private val subtitlePreferences: SubtitlePreferences by injectLazy()
-    private val audioPreferences: AudioPreferences by injectLazy()
-    private val advancedPreferences: AdvancedPlayerPreferences by injectLazy()
-    private val networkPreferences: NetworkPreferences by injectLazy()
+    private val appGraph by lazy { context.appGraph }
+    private val playerPreferences get() = appGraph.playerPreferences
+    private val decoderPreferences get() = appGraph.decoderPreferences
+    private val subtitlePreferences get() = appGraph.subtitlePreferences
+    private val audioPreferences get() = appGraph.audioPreferences
+    private val advancedPreferences get() = appGraph.advancedPlayerPreferences
+    private val networkPreferences get() = appGraph.networkPreferences
 
     var isExiting = false
 
@@ -76,9 +80,25 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet?) : BaseMPVView(
         }
     }
 
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        super.surfaceChanged(holder, format, width, height)
+        // The surface is resized by folding, rotating and the tabletop split; Stretch has to follow it.
+        val mpv = mpv ?: return
+        if (width <= 0 || height <= 0) return
+        mpv.applyVideoAspect(playerPreferences.aspectState().get(), width / height.toDouble())
+        // mpv only renders the resized surface with the next frame, so a paused video would keep showing a
+        // stale, wrongly sized buffer. Re-decoding the current frame is how mpv itself refreshes paused video.
+        if (mpv.getPropertyBoolean("pause") == true && mpv.getPropertyDouble("time-pos") != null) {
+            mpv.command("seek", "0", "relative+exact")
+        }
+    }
+
+    private val videoOutput: String
+        get() = if (decoderPreferences.gpuNext().get()) "gpu-next" else "gpu"
+
     fun init(mpvInst: MPV) {
         this.mpv = mpvInst
-        setVo(if (decoderPreferences.gpuNext().get()) "gpu-next" else "gpu")
+        setVo(videoOutput)
         mpv?.setPropertyBoolean("pause", true)
         setSafeOptionString("profile", "fast")
         mpv?.setOptionString("hwdec", if (decoderPreferences.tryHWDecoding().get()) "auto" else "no")
@@ -99,9 +119,27 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet?) : BaseMPVView(
         resetTrackSelection()
 
         // Limit demuxer cache since the defaults are too high for mobile devices
-        val cacheMegs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) 64 else 32
+        val cacheMegs = playerPreferences.playerBufferMegabytes().get().takeIf { it > 0 }
+            ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) 64 else 32
         setSafeOptionString("demuxer-max-bytes", "${cacheMegs * 1024 * 1024}")
         setSafeOptionString("demuxer-max-back-bytes", "${cacheMegs * 1024 * 1024}")
+
+        // A connection that drops or stalls in the middle of an HLS segment otherwise loses the rest of
+        // that segment, so playback jumps ahead a few seconds (or freezes until mpv's 60s timeout).
+        // FFmpeg's HLS demuxer doesn't pass `reconnect` on to segment requests, but mpv propagates
+        // demuxer-lavf-o to them, so the segment resumes from where it was cut with a Range request.
+        setSafeOptionString("network-timeout", "10")
+        setSafeOptionString(
+            "demuxer-lavf-o",
+            "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5",
+        )
+
+        // By default ffmpeg analyzes up to 5 MB or 5 seconds before playing. On HLS that downloads
+        // the first segments of the video even when playback resumes much later in it.
+        if (playerPreferences.fastVideoStart().get()) {
+            setSafeOptionString("demuxer-lavf-probesize", "${FAST_START_PROBE_BYTES}")
+            setSafeOptionString("demuxer-lavf-analyzeduration", "$FAST_START_ANALYZE_SECONDS")
+        }
 
         val screenshotDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
         screenshotDir.mkdirs()
@@ -119,6 +157,17 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet?) : BaseMPVView(
         setupSubtitlesOptions()
         setupAudioOptions()
         observeProperties()
+    }
+
+    /**
+     * Shows [mpvInst], which [init] already set up for the view of an activity that was recreated.
+     * Setting it up again would restart its video output while no surface is attached, which
+     * leaves the video black.
+     */
+    fun attach(mpvInst: MPV) {
+        // Before mpv is set, this only picks the video output to start once the surface is attached
+        setVo(videoOutput)
+        this.mpv = mpvInst
     }
 
     fun observeProperties() {
@@ -218,7 +267,10 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet?) : BaseMPVView(
     )
 
     private fun setupAudioOptions() {
-        mpv?.setOptionString("alang", audioPreferences.preferredAudioLanguages().get())
+        mpv?.setOptionString(
+            "alang",
+            LanguageTags.toMpvAlang(audioPreferences.preferredAudioLanguages().get().split(",")),
+        )
         mpv?.setOptionString("audio-delay", (audioPreferences.audioDelay().get() / 1000.0).toString())
         mpv?.setOptionString("audio-pitch-correction", audioPreferences.enablePitchCorrection().get().toString())
         mpv?.setOptionString("volume-max", (audioPreferences.volumeBoostCap().get() + 100).toString())
@@ -263,3 +315,7 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet?) : BaseMPVView(
         mpv?.setOptionString("sub-scale", subtitlePreferences.subtitleFontScale().get().toString())
     }
 }
+
+// Enough to read the codec setup of a couple of seconds of 1080p video.
+private const val FAST_START_PROBE_BYTES = 2 * 1024 * 1024
+private const val FAST_START_ANALYZE_SECONDS = 2

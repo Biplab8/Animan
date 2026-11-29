@@ -43,6 +43,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
+import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.ui.Modifier
@@ -79,6 +80,7 @@ import eu.kanade.tachiyomi.databinding.PlayerLayoutBinding
 import eu.kanade.tachiyomi.network.NetworkPreferences
 import eu.kanade.tachiyomi.source.anime.isNsfw
 import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
+import eu.kanade.tachiyomi.ui.player.cache.VideoCacheProxy
 import eu.kanade.tachiyomi.ui.player.controls.PlayerControls
 import eu.kanade.tachiyomi.ui.player.network.NetworkStreamRequest
 import eu.kanade.tachiyomi.ui.player.settings.AdvancedPlayerPreferences
@@ -88,6 +90,7 @@ import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
 import eu.kanade.tachiyomi.ui.player.settings.SubtitlePreferences
 import eu.kanade.tachiyomi.ui.player.utils.ChapterUtils
 import eu.kanade.tachiyomi.ui.player.utils.ChapterUtils.Companion.getStringRes
+import eu.kanade.tachiyomi.ui.player.utils.LanguageTags
 import eu.kanade.tachiyomi.util.system.powerManager
 import eu.kanade.tachiyomi.util.system.toShareIntent
 import eu.kanade.tachiyomi.util.system.toast
@@ -104,6 +107,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
 import mihon.app.di.AppGraph
+import mihon.app.di.appGraph
 import mihon.core.metro.metroGraph
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.preference.PreferenceStore
@@ -115,8 +119,6 @@ import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.storage.service.StorageManager
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -129,7 +131,7 @@ class PlayerActivity : BaseActivity() {
     private val graph: AppGraph by lazy { metroGraph() }
     private val viewModel by viewModels<PlayerViewModel> { graph.viewModelFactory }
     private val binding by lazy { PlayerLayoutBinding.inflate(layoutInflater) }
-    private val playerObserver by lazy { PlayerObserver(this) }
+    private val playerObserver by lazy { PlayerObserver(this, viewModel) }
     val player by lazy { binding.player }
     private val mpv by lazy { viewModel.mpv }
     val windowInsetsController by lazy { WindowCompat.getInsetsController(window, window.decorView) }
@@ -268,13 +270,29 @@ class PlayerActivity : BaseActivity() {
                 withUIContext {
                     setInitialEpisodeError(exception)
                 }
+                // The activity is finishing and nothing was loaded to play.
+                return@launchNonCancellable
+            }
+
+            val source = viewModel.currentSource.value
+            if (source == null) {
+                logcat(LogPriority.ERROR) { "Player initialized without a source" }
+                withUIContext {
+                    setInitialEpisodeError(
+                        PlayerViewModel.ExceptionWithStringResource(
+                            "No source loaded",
+                            AYMR.strings.no_episode_loaded,
+                        ),
+                    )
+                }
+                return@launchNonCancellable
             }
 
             viewModel.updateIsLoadingHosters(false)
 
             lifecycleScope.launch {
                 viewModel.loadHosters(
-                    source = viewModel.currentSource.value!!,
+                    source = source,
                     hosterList = initResult.first.hosterList ?: emptyList(),
                     hosterIndex = initResult.first.videoIndex.first,
                     videoIndex = initResult.first.videoIndex.second,
@@ -293,7 +311,11 @@ class PlayerActivity : BaseActivity() {
         super.onCreate(savedInstanceState)
         setContentView(binding.root)
 
-        setupPlayerMPV()
+        // A configuration change recreates the activity but keeps the view model, and with it the mpv
+        // instance and the episode it has loaded
+        val isRecreated = viewModel.isMpvSetUp
+
+        setupPlayerMPV(isRecreated)
         setupPlayerAudio()
         setupMediaSession()
         setupPlayerOrientation()
@@ -416,7 +438,9 @@ class PlayerActivity : BaseActivity() {
             }
         }
 
-        onNewIntent(this.intent)
+        if (!isRecreated) {
+            onNewIntent(this.intent)
+        }
     }
 
     override fun onDestroy() {
@@ -442,7 +466,10 @@ class PlayerActivity : BaseActivity() {
 
         mpv.removeLogObserver(playerObserver)
         mpv.removeObserver(playerObserver)
-        Thread { runCatching { mpv.close() } }.start()
+        // On a configuration change the view model, and its mpv, are kept for the recreated activity
+        if (!isChangingConfigurations) {
+            Thread { runCatching { mpv.close() } }.start()
+        }
         castManager.cleanup()
         viewModel.stopHttpServer()
 
@@ -565,7 +592,7 @@ class PlayerActivity : BaseActivity() {
         }
     }
 
-    private fun setupPlayerMPV() {
+    private fun setupPlayerMPV(isRecreated: Boolean) {
         val mpvDir = UniFile.fromFile(applicationContext.filesDir)!!.createDirectory(MPV_DIR)!!
 
         val mpvConfFile = mpvDir.createFile("mpv.conf")!!
@@ -579,7 +606,12 @@ class PlayerActivity : BaseActivity() {
         mpv.setOptionString("sub-ass-force-margins", showBlackBars)
         mpv.setOptionString("sub-use-margins", showBlackBars)
 
-        player.init(mpv)
+        if (isRecreated) {
+            player.attach(mpv)
+        } else {
+            player.init(mpv)
+            viewModel.isMpvSetUp = true
+        }
 
         mpv.addLogObserver(playerObserver)
         mpv.addObserver(playerObserver)
@@ -692,8 +724,15 @@ class PlayerActivity : BaseActivity() {
         super.onConfigurationChanged(newConfig)
     }
 
+    // Player messages replace each other: Android queues toasts, so a quick run of failing videos
+    // would otherwise keep showing stale "failed" and "switching" messages long after the last one
+    private var lastToast: Toast? = null
+
     fun showToast(message: String) {
-        runOnUiThread { toast(message) }
+        runOnUiThread {
+            lastToast?.cancel()
+            lastToast = toast(message)
+        }
     }
 
     fun showSoftwareKeyboard() {
@@ -823,7 +862,7 @@ class PlayerActivity : BaseActivity() {
         logcat(LogPriority.ERROR) { "Failed to load track: $url" }
     }
 
-    internal fun event(eventId: Int, data: MPVNode) {
+    internal fun event(eventId: Int, data: MPVNode, playbackId: Int) {
         if (player.isExiting) return
         when (eventId) {
             MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
@@ -845,19 +884,24 @@ class PlayerActivity : BaseActivity() {
                 }
 
                 logcat(LogPriority.ERROR) { errorMessage }
-                showToast(errorMessage)
-
-                viewModel.setCurrentVideoError()
-
-                if (playerPreferences.switchOnFailure().get()) {
-                    if (!viewModel.loadBestVideo()) {
-                        finish()
-                    }
-                } else {
-                    viewModel.setIsStopped(true)
+                if (playbackId == viewModel.videoCachePlaybackId && playbackId == viewModel.playbackId) {
+                    viewModel.videoCachePlaybackId = -1
+                    retryWithoutVideoCache()
+                    return
                 }
+                viewModel.onPlaybackError(playbackId, errorMessage)
             }
         }
+    }
+
+    // The cache is only a speedup: a broken block or a host the proxy can't handle must never stop
+    // a video that plays fine on its own.
+    private fun retryWithoutVideoCache() {
+        val video = viewModel.currentVideo.value ?: return
+        // While the episode is still opening, setVideo picks the saved resume position itself.
+        val position = if (viewModel.isLoadingEpisode.value) null else (viewModel.pos.value * 1000).toLong()
+        logcat(LogPriority.WARN) { "Retrying ${video.videoTitle} without the video cache" }
+        runOnUiThread { setVideo(video, position, useVideoCache = false) }
     }
 
     fun createPipParams(): PictureInPictureParams {
@@ -1180,6 +1224,8 @@ class PlayerActivity : BaseActivity() {
                         }
                     } else {
                         logcat(LogPriority.ERROR) { "Error getting links" }
+                        viewModel.updateIsLoadingEpisode(false)
+                        launchUI { toast(AYMR.strings.no_hosters) }
                     }
 
                     if (isInPictureInPictureMode && pipEpisodeToasts) {
@@ -1198,14 +1244,19 @@ class PlayerActivity : BaseActivity() {
     }
 
     @OptIn(DelicateCoroutinesApi::class)
-    fun setVideo(video: Video?, position: Long? = null) {
+    fun setVideo(video: Video?, position: Long? = null, useVideoCache: Boolean = true) {
         if (player.isExiting) return
         if (video == null) return
+        viewModel.onVideoHandedToPlayer()
         httpServer?.stop()
         httpServer = null
 
         setHttpOptions(video)
         player.resetTrackSelection()
+        // mpv's initial audio pick follows the show's language; TrackSelect confirms it once tracks load
+        viewModel.audioTarget?.languages?.takeIf { it.isNotEmpty() }?.let { languages ->
+            mpv.setPropertyString("alang", LanguageTags.toMpvAlang(languages))
+        }
 
         if (viewModel.isLoadingEpisode.value) {
             viewModel.currentEpisode.value?.let { episode ->
@@ -1219,7 +1270,7 @@ class PlayerActivity : BaseActivity() {
                 mpv.command("set", "start", "${resumePosition / 1000F}")
             }
         } else {
-            mpv.getPropertyInt("time-pos")?.let {
+            (position?.div(1000F) ?: mpv.getPropertyInt("time-pos"))?.let {
                 mpv.command("set", "start", "$it")
             }
         }
@@ -1236,7 +1287,7 @@ class PlayerActivity : BaseActivity() {
                 )
         ) {
             lifecycleScope.launchIO {
-                TorrentServerService.start()
+                TorrentServerService.start(this@PlayerActivity)
                 torrentLinkHandler(video.videoUrl, video.videoTitle, videoOptions)
             }
         } else {
@@ -1259,6 +1310,13 @@ class PlayerActivity : BaseActivity() {
                     val newVideo = video.copyHttpServer(port)
                     videoUrl = newVideo.videoUrl
                     viewModel.updateVideo(newVideo)
+                } else if (useVideoCache && videoUrl.startsWith("http")) {
+                    val cacheKey = viewModel.videoCacheKey(video)
+                    VideoCacheProxy.shared(applicationContext)?.proxyUrl(videoUrl, cacheKey)?.let {
+                        videoUrl = it
+                        viewModel.videoCachePlaybackId = viewModel.playbackId
+                        cacheKey?.let(viewModel::preferEvictingOtherVideos)
+                    }
                 }
 
                 mpv.command(
@@ -1298,7 +1356,7 @@ class PlayerActivity : BaseActivity() {
         var index = 0
 
         // Wait for torrent server to be ready
-        if (!TorrentServerService.wait(20)) {
+        if (!TorrentServerService.wait(this@PlayerActivity, 20)) {
             withUIContext<Unit> { toast(MR.strings.unknown_error) }
             return
         }
@@ -1437,6 +1495,7 @@ class PlayerActivity : BaseActivity() {
     // at void is.xyz.mpv.MPV.event(int, MPVNode) (MPV.java)
     private suspend fun fileLoaded() {
         if (player.isExiting) return
+        viewModel.onFileLoaded()
         setMpvOptions()
         setMpvMediaTitle()
         runOnUiThread { setupPlayerOrientation() }
@@ -1592,7 +1651,12 @@ class PlayerActivity : BaseActivity() {
                     DiscordRPCService.setPlayerActivity(
                         context = this@PlayerActivity,
                         PlayerData(
-                            incognitoMode = viewModel.currentSource.value?.isNsfw() == true || viewModel.incognitoMode,
+                            incognitoMode =
+                            viewModel.currentSource.value?.isNsfw(
+                                this@PlayerActivity.appGraph.animeExtensionManager,
+                            ) ==
+                                true ||
+                                viewModel.incognitoMode,
                             animeId = anime.id,
                             animeTitle = anime.ogTitle,
                             thumbnailUrl = anime.thumbnailUrl ?: "",

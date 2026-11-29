@@ -75,20 +75,16 @@ import eu.kanade.tachiyomi.ui.player.controls.components.TextPlayerUpdate
 import eu.kanade.tachiyomi.ui.player.controls.components.ThumbnailPreview
 import eu.kanade.tachiyomi.ui.player.controls.components.VolumeSlider
 import eu.kanade.tachiyomi.ui.player.controls.components.sheets.toFixed
-import eu.kanade.tachiyomi.ui.player.settings.AudioPreferences
-import eu.kanade.tachiyomi.ui.player.settings.GesturePreferences
-import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
-import eu.kanade.tachiyomi.ui.player.settings.SubtitlePreferences
+import eu.kanade.tachiyomi.ui.player.loader.HosterPriority
 import `is`.xyz.mpv.MPV
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
+import mihon.app.di.appGraph
 import tachiyomi.presentation.core.components.material.padding
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
 import tachiyomi.source.local.entries.anime.LocalAnimeSource
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 
 @Suppress("CompositionLocalAllowlist")
 val LocalPlayerButtonsClickEvent = staticCompositionLocalOf { {} }
@@ -103,11 +99,13 @@ fun PlayerControls(
     var showCastSheet by remember { mutableStateOf(false) }
     val castState by castManager.castState.collectAsState()
 
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val appGraph = remember(context) { context.appGraph }
     val spacing = MaterialTheme.padding
-    val playerPreferences = remember { Injekt.get<PlayerPreferences>() }
-    val gesturePreferences = remember { Injekt.get<GesturePreferences>() }
-    val audioPreferences = remember { Injekt.get<AudioPreferences>() }
-    val subtitlePreferences = remember { Injekt.get<SubtitlePreferences>() }
+    val playerPreferences = remember { appGraph.playerPreferences }
+    val gesturePreferences = remember { appGraph.gesturePreferences }
+    val audioPreferences = remember { appGraph.audioPreferences }
+    val subtitlePreferences = remember { appGraph.subtitlePreferences }
     val interactionSource = remember { MutableInteractionSource() }
     val controlsShown by viewModel.controlsShown.collectAsState()
     val areControlsLocked by viewModel.areControlsLocked.collectAsState()
@@ -598,6 +596,9 @@ fun PlayerControls(
         val selectedAudio by viewModel.selectedAudio.collectAsState()
         val isLoadingHosters by viewModel.isLoadingHosters.collectAsState()
         val hosterState by viewModel.hosterState.collectAsState()
+        val videoDownload by viewModel.videoDownload.collectAsState()
+        val disabledHostersPref by playerPreferences.disabledHosters().collectAsState()
+        val disabledHosters = remember(disabledHostersPref) { HosterPriority.parseNames(disabledHostersPref).toSet() }
         val expandedState by viewModel.hosterExpandedList.collectAsState()
         val selectedHosterVideoIndex by viewModel.selectedHosterVideoIndex.collectAsState()
         val decoder by viewModel.currentDecoder.collectAsState()
@@ -627,6 +628,16 @@ fun PlayerControls(
             selectedVideoIndex = selectedHosterVideoIndex,
             onClickHoster = viewModel::onHosterClicked,
             onClickVideo = viewModel::onVideoClicked,
+            onDownloadVideo = viewModel::onVideoDownloadClicked,
+            videoDownload = videoDownload,
+            onCancelDownload = viewModel::cancelEpisodeDownload,
+            onReloadHosters = viewModel::reloadHostersWithoutCache,
+            onEditHosterPriority = { viewModel.showSheet(Sheets.HosterPriority) },
+            disabledHosters = disabledHosters,
+            onSaveHosterPriority = { order, disabled ->
+                viewModel.updateHosterPriority(order, disabled)
+                viewModel.showSheet(Sheets.QualityTracks)
+            },
             displayHosters = Pair(showFailedHosters, emptyHosters),
 
             chapter = currentChapter?.toSegment(),

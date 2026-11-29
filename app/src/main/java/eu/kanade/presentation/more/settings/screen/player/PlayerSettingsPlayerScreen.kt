@@ -1,17 +1,21 @@
 package eu.kanade.presentation.more.settings.screen.player
 
+import android.content.Context
 import android.os.Build
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import eu.kanade.core.preference.asState
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.presentation.more.settings.Preference
 import eu.kanade.presentation.more.settings.screen.SearchableSettings
-import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.ui.player.AMNIS
 import eu.kanade.tachiyomi.ui.player.JUST_PLAYER
 import eu.kanade.tachiyomi.ui.player.MPV_KT
@@ -26,23 +30,37 @@ import eu.kanade.tachiyomi.ui.player.PlayerOrientation
 import eu.kanade.tachiyomi.ui.player.VLC_PLAYER
 import eu.kanade.tachiyomi.ui.player.WEB_VIDEO_CASTER
 import eu.kanade.tachiyomi.ui.player.X_PLAYER
+import eu.kanade.tachiyomi.ui.player.cache.VideoCacheProxy
+import eu.kanade.tachiyomi.ui.player.loader.HosterCache
+import eu.kanade.tachiyomi.ui.player.loader.HosterPriority
+import eu.kanade.tachiyomi.ui.player.settings.HOSTER_CACHE_DURATIONS
+import eu.kanade.tachiyomi.ui.player.settings.HOSTER_LIST_CACHE_DURATIONS
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
+import eu.kanade.tachiyomi.ui.player.settings.hosterCacheDurationLabel
 import eu.kanade.tachiyomi.util.LocalHttpServerHolder
 import eu.kanade.tachiyomi.util.LocalHttpServerService
+import eu.kanade.tachiyomi.util.formatBinarySize
+import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toPersistentMap
+import kotlinx.serialization.Serializable
+import mihon.app.di.appGraph
 import tachiyomi.core.common.i18n.stringResource
+import tachiyomi.core.common.util.lang.launchIO
+import tachiyomi.core.common.util.lang.withIOContext
+import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.i18n.tail.TLMR
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 import java.text.NumberFormat
+import java.util.Locale
 
-object PlayerSettingsPlayerScreen : Screen(), SearchableSettings {
+@Serializable
+data object PlayerSettingsPlayerScreen : SearchableSettings {
 
     @ReadOnlyComposable
     @Composable
@@ -50,10 +68,12 @@ object PlayerSettingsPlayerScreen : Screen(), SearchableSettings {
 
     @Composable
     override fun getPreferences(): List<Preference> {
-        val playerPreferences = remember { Injekt.get<PlayerPreferences>() }
-        val basePreferences = remember { Injekt.get<BasePreferences>() }
+        val context = LocalContext.current
+        val appGraph = remember(context) { context.appGraph }
+        val playerPreferences = remember { appGraph.playerPreferences }
+        val basePreferences = remember { appGraph.basePreferences }
         val deviceSupportsPip = basePreferences.deviceHasPip
-        val localHttpServerHolder = remember { Injekt.get<LocalHttpServerHolder>() }
+        val localHttpServerHolder = remember { appGraph.localHttpServerHolder }
 
         return listOfNotNull(
             Preference.PreferenceItem.ListPreference(
@@ -83,6 +103,7 @@ object PlayerSettingsPlayerScreen : Screen(), SearchableSettings {
             ),
             getControlsGroup(playerPreferences = playerPreferences),
             getHosterGroup(playerPreferences = playerPreferences),
+            getVideoCacheGroup(playerPreferences = playerPreferences),
             getDisplayGroup(playerPreferences = playerPreferences),
             getIntroSkipGroup(playerPreferences = playerPreferences),
             if (deviceSupportsPip) getPipGroup(playerPreferences = playerPreferences) else null,
@@ -90,7 +111,7 @@ object PlayerSettingsPlayerScreen : Screen(), SearchableSettings {
                 playerPreferences = playerPreferences,
                 basePreferences = basePreferences,
             ),
-            geCastServerGroup(localHttpServerHolder),
+            geCastServerGroup(context, localHttpServerHolder),
         )
     }
 
@@ -134,6 +155,37 @@ object PlayerSettingsPlayerScreen : Screen(), SearchableSettings {
     private fun getHosterGroup(playerPreferences: PlayerPreferences): Preference.PreferenceGroup {
         val showFailure = playerPreferences.showFailedHosters()
         val showEmpty = playerPreferences.showEmptyHosters()
+        val switchOnFailure = playerPreferences.switchOnFailure()
+        val priorityPref = playerPreferences.hosterPriority()
+        val priority by priorityPref.collectAsState()
+        val context = LocalContext.current
+        val cacheMinutes = playerPreferences.hosterCacheMinutes()
+        val disabledPref = playerPreferences.disabledHosters()
+        val disabled by disabledPref.collectAsState()
+        // Hosters are named by each extension, so only the ones saved from the player are known.
+        val savedHosters = remember(priority, disabled) {
+            (HosterPriority.parseNames(priority) + HosterPriority.parseNames(disabled)).distinct()
+        }
+        val disabledHosters = remember(disabled) { HosterPriority.parseNames(disabled).toSet() }
+        var showPriorityDialog by remember { mutableStateOf(false) }
+        var linkCacheBytes by remember { mutableLongStateOf(0L) }
+        val scope = rememberCoroutineScope()
+        LaunchedEffect(Unit) {
+            linkCacheBytes = withIOContext { HosterCache.shared(context).sizeBytes() }
+        }
+
+        if (showPriorityDialog) {
+            HosterPriorityDialog(
+                hosterNames = savedHosters,
+                disabledNames = disabledHosters,
+                onConfirm = { order, disabledNames ->
+                    priorityPref.set(order.joinToString(", "))
+                    disabledPref.set(disabledNames.joinToString(", "))
+                    showPriorityDialog = false
+                },
+                onDismissRequest = { showPriorityDialog = false },
+            )
+        }
 
         return Preference.PreferenceGroup(
             title = stringResource(AYMR.strings.pref_hosters),
@@ -146,8 +198,153 @@ object PlayerSettingsPlayerScreen : Screen(), SearchableSettings {
                     preference = showEmpty,
                     title = stringResource(AYMR.strings.pref_hosters_show_empty),
                 ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.rememberLastVideo(),
+                    title = stringResource(TLMR.strings.pref_remember_last_video),
+                    subtitle = stringResource(TLMR.strings.pref_remember_last_video_summary),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = switchOnFailure,
+                    title = stringResource(AYMR.strings.pref_hosters_switch_on_error),
+                    subtitle = stringResource(AYMR.strings.pref_hosters_switch_on_error_summary),
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(AYMR.strings.pref_hosters_priority),
+                    subtitle = hosterPrioritySummary(savedHosters, disabledHosters),
+                    enabled = savedHosters.isNotEmpty(),
+                    onClick = { showPriorityDialog = true },
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(AYMR.strings.pref_hosters_priority_reset),
+                    enabled = savedHosters.isNotEmpty(),
+                    onClick = {
+                        priorityPref.set("")
+                        disabledPref.set("")
+                    },
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = playerPreferences.hosterListCacheMinutes(),
+                    entries = HOSTER_LIST_CACHE_DURATIONS
+                        .associateWith { context.hosterCacheDurationLabel(it) }
+                        .toImmutableMap(),
+                    title = stringResource(AYMR.strings.pref_hoster_list_cache_duration),
+                    subtitle = stringResource(AYMR.strings.pref_hoster_list_cache_duration_summary),
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = cacheMinutes,
+                    entries = HOSTER_CACHE_DURATIONS
+                        .associateWith { context.hosterCacheDurationLabel(it) }
+                        .toImmutableMap(),
+                    title = stringResource(AYMR.strings.pref_hoster_cache_duration),
+                    subtitle = stringResource(AYMR.strings.pref_hoster_cache_duration_summary),
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(AYMR.strings.pref_hoster_cache_clear),
+                    subtitle = stringResource(
+                        TLMR.strings.pref_video_cache_clear_summary,
+                        formatBinarySize(linkCacheBytes),
+                    ),
+                    onClick = {
+                        scope.launchIO {
+                            HosterCache.shared(context).clear()
+                            withUIContext {
+                                linkCacheBytes = 0L
+                                context.toast(AYMR.strings.pref_hoster_cache_cleared)
+                            }
+                        }
+                    },
+                ),
             ),
         )
+    }
+
+    @Composable
+    private fun getVideoCacheGroup(playerPreferences: PlayerPreferences): Preference.PreferenceGroup {
+        val context = LocalContext.current
+        val scope = rememberCoroutineScope()
+        val maxMegabytes = playerPreferences.videoCacheMaxMegabytes()
+        val videoCacheEnabled = maxMegabytes.collectAsState().value > 0
+        var usedBytes by remember { mutableLongStateOf(0L) }
+        LaunchedEffect(Unit) {
+            usedBytes = withIOContext { VideoCacheProxy.sharedStore(context).sizeBytes() }
+        }
+
+        return Preference.PreferenceGroup(
+            title = stringResource(TLMR.strings.pref_video_cache),
+            preferenceItems = persistentListOf(
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.preloadNextEpisode(),
+                    title = stringResource(TLMR.strings.pref_preload_next_episode),
+                    subtitle = stringResource(TLMR.strings.pref_preload_next_episode_summary),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.clearVideoCacheWhenDone(),
+                    title = stringResource(TLMR.strings.pref_clear_video_cache_when_done),
+                    subtitle = stringResource(TLMR.strings.pref_clear_video_cache_when_done_summary),
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = playerPreferences.playerBufferMegabytes(),
+                    entries = PLAYER_BUFFER_SIZES_MB
+                        .associateWith { megabytes ->
+                            if (megabytes == 0) {
+                                context.stringResource(TLMR.strings.pref_player_buffer_auto)
+                            } else {
+                                formatBinarySize(megabytes * 1024L * 1024L)
+                            }
+                        }
+                        .toImmutableMap(),
+                    title = stringResource(TLMR.strings.pref_player_buffer),
+                    subtitle = stringResource(TLMR.strings.pref_player_buffer_summary),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.fastVideoStart(),
+                    title = stringResource(TLMR.strings.pref_fast_video_start),
+                    subtitle = stringResource(TLMR.strings.pref_fast_video_start_summary),
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = maxMegabytes,
+                    entries = VIDEO_CACHE_SIZES_MB
+                        .associateWith { megabytes ->
+                            if (megabytes == 0) {
+                                context.stringResource(TLMR.strings.pref_video_cache_off)
+                            } else {
+                                formatBinarySize(megabytes * 1024L * 1024L)
+                            }
+                        }
+                        .toImmutableMap(),
+                    title = stringResource(TLMR.strings.pref_video_cache_size),
+                    subtitle = stringResource(TLMR.strings.pref_video_cache_size_summary),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.prefetchVideoSegments(),
+                    title = stringResource(TLMR.strings.pref_prefetch_video_segments),
+                    subtitle = stringResource(TLMR.strings.pref_prefetch_video_segments_summary),
+                    enabled = videoCacheEnabled,
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(TLMR.strings.pref_video_cache_clear),
+                    subtitle = stringResource(
+                        TLMR.strings.pref_video_cache_clear_summary,
+                        formatBinarySize(usedBytes),
+                    ),
+                    onClick = {
+                        scope.launchIO {
+                            VideoCacheProxy.sharedStore(context).clear()
+                            usedBytes = 0L
+                        }
+                        context.toast(TLMR.strings.pref_video_cache_cleared)
+                    },
+                ),
+            ),
+        )
+    }
+
+    @Composable
+    private fun hosterPrioritySummary(hosters: List<String>, disabled: Set<String>): String {
+        if (hosters.isEmpty()) return stringResource(AYMR.strings.pref_hosters_priority_empty)
+        val enabled = hosters.filterNot { it in disabled }.joinToString(", ")
+        if (disabled.isEmpty()) return enabled
+        return stringResource(AYMR.strings.pref_hosters_priority_summary, enabled, disabled.size)
     }
 
     @Composable
@@ -309,12 +506,19 @@ object PlayerSettingsPlayerScreen : Screen(), SearchableSettings {
     @Composable
     private fun getCastGroup(playerPreferences: PlayerPreferences): Preference.PreferenceGroup {
         val enableCast = playerPreferences.enableCast()
+        val castEnabled by enableCast.collectAsState()
         return Preference.PreferenceGroup(
             title = stringResource(TLMR.strings.pref_category_cast),
             preferenceItems = persistentListOf(
                 Preference.PreferenceItem.SwitchPreference(
                     preference = enableCast,
                     title = stringResource(TLMR.strings.pref_enable_cast),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.showCastBubble(),
+                    title = stringResource(TLMR.strings.pref_show_cast_bubble),
+                    subtitle = stringResource(TLMR.strings.pref_show_cast_bubble_summary),
+                    enabled = castEnabled,
                 ),
             ),
         )
@@ -358,6 +562,7 @@ object PlayerSettingsPlayerScreen : Screen(), SearchableSettings {
 
     @Composable
     private fun geCastServerGroup(
+        context: Context,
         localHttpServerHolder: LocalHttpServerHolder,
     ): Preference.PreferenceGroup {
         return Preference.PreferenceGroup(
@@ -369,7 +574,7 @@ object PlayerSettingsPlayerScreen : Screen(), SearchableSettings {
                     onValueChanged = {
                         try {
                             Integer.parseInt(it)
-                            LocalHttpServerService.stop()
+                            LocalHttpServerService.stop(context)
                             true
                         } catch (e: Exception) {
                             false
@@ -396,3 +601,6 @@ val externalPlayers = listOf(
     WEB_VIDEO_CASTER,
     AMNIS,
 )
+
+private val VIDEO_CACHE_SIZES_MB = listOf(0, 256, 512, 1024, 2048, 4096)
+private val PLAYER_BUFFER_SIZES_MB = listOf(0, 32, 64, 128, 256)

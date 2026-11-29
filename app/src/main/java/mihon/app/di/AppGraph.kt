@@ -12,6 +12,8 @@ import dev.zacsweers.metrox.viewmodel.MetroViewModelFactory
 import dev.zacsweers.metrox.viewmodel.ViewModelGraph
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.domain.connections.service.ConnectionsPreferences
+import eu.kanade.domain.entries.anime.interactor.GetAnimeAudioLanguage
+import eu.kanade.domain.entries.anime.interactor.SetAnimeAudioLanguage
 import eu.kanade.domain.entries.anime.interactor.SetAnimeViewerFlags
 import eu.kanade.domain.entries.anime.interactor.SyncSeasonsWithSource
 import eu.kanade.domain.entries.anime.interactor.UpdateAnime
@@ -112,7 +114,6 @@ import eu.kanade.tachiyomi.ui.player.settings.SubtitlePreferences
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.setting.track.BaseOAuthLoginActivity
-import eu.kanade.tachiyomi.ui.webview.WebViewActivity
 import eu.kanade.tachiyomi.util.CrashLogUtil
 import eu.kanade.tachiyomi.util.LocalHttpServerHolder
 import kotlinx.coroutines.CoroutineScope
@@ -247,7 +248,6 @@ interface AppGraph : ViewModelGraph {
     fun inject(mainActivity: MainActivity)
     fun inject(readerActivity: ReaderActivity)
     fun inject(playerActivity: PlayerActivity)
-    fun inject(webViewActivity: WebViewActivity)
     fun inject(baseOAuthLoginActivity: BaseOAuthLoginActivity)
     fun inject(libraryUpdateJob: MangaLibraryUpdateJob)
     fun inject(animeLibraryUpdateJob: AnimeLibraryUpdateJob)
@@ -438,6 +438,8 @@ interface AppGraph : ViewModelGraph {
     val updateAnimeFromRemote: UpdateAnimeFromRemote
     val imageSaver: ImageSaver
     val setAnimeViewerFlags: SetAnimeViewerFlags
+    val getAnimeAudioLanguage: GetAnimeAudioLanguage
+    val setAnimeAudioLanguage: SetAnimeAudioLanguage
     val setMangaViewerFlags: SetMangaViewerFlags
     val setAnimeEpisodeFlags: SetAnimeEpisodeFlags
     val setMangaChapterFlags: SetMangaChapterFlags

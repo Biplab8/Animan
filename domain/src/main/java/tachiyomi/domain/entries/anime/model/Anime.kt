@@ -13,7 +13,6 @@ import kotlinx.serialization.json.JsonObject
 import mihon.core.common.extensions.EMPTY
 import tachiyomi.core.common.preference.TriState
 import tachiyomi.domain.entries.anime.interactor.GetCustomAnimeInfo
-import uy.kohesive.injekt.injectLazy
 import java.io.ObjectStreamException
 import kotlin.math.pow
 import kotlin.time.Instant
@@ -58,12 +57,16 @@ data class Anime(
     val seasonNumber: Double,
     val seasonSourceOrder: Long,
     val memo: JsonObject,
+    /** Per-anime audio language, see [AUDIO_LANGUAGE_DEFAULT] and [AUDIO_LANGUAGE_ORIGINAL]. */
+    val audioLanguage: String = AUDIO_LANGUAGE_DEFAULT,
+    /** Cached original language of the show, `"<tag>:<origin>"`, or empty when not resolved yet. */
+    val originalLanguage: String = "",
 ) : JavaSerializable {
 
     // SY -->
     @kotlinx.serialization.Transient
     private val customAnimeInfo = if (favorite) {
-        getCustomAnimeInfo.get(id)
+        getCustomAnimeInfo?.get(id)
     } else {
         null
     }
@@ -360,6 +363,12 @@ data class Anime(
         const val ANIME_AIRING_TIME_MASK = 0x0FFFFFFFF000000L
         const val ANIME_INTRO_DISABLE_MASK = 0x100000000000000L
 
+        /** [audioLanguage] value that follows the global "Default audio language" setting. */
+        const val AUDIO_LANGUAGE_DEFAULT = ""
+
+        /** [audioLanguage] value that picks the show's original language. */
+        const val AUDIO_LANGUAGE_ORIGINAL = "original"
+
         fun create() = Anime(
             id = -1L,
             url = "",
@@ -401,7 +410,8 @@ data class Anime(
         )
 
         // SY -->
-        private val getCustomAnimeInfo: GetCustomAnimeInfo by injectLazy()
+        @Volatile
+        var getCustomAnimeInfo: GetCustomAnimeInfo? = null
         // SY <--
     }
 
@@ -417,4 +427,16 @@ data class Anime(
             return Json.decodeFromString<Anime>(data)
         }
     }
+}
+
+/**
+ * This entry with the cover URL from [fromSource], a fresh copy from the source, when this entry
+ * isn't in the library and the source reports a cover. Entries outside the library otherwise keep
+ * the cover URL from the first time they were seen, so a source that moves or fixes its covers
+ * keeps showing the old ones. Returns this same instance when nothing changes.
+ */
+fun Anime.withSourceCover(fromSource: Anime): Anime {
+    val sourceCover = fromSource.thumbnailUrl
+    if (favorite || sourceCover.isNullOrBlank() || sourceCover == thumbnailUrl) return this
+    return copy(thumbnailUrl = sourceCover)
 }

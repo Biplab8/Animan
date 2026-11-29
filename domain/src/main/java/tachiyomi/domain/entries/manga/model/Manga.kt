@@ -10,7 +10,6 @@ import kotlinx.serialization.json.JsonObject
 import mihon.core.common.extensions.EMPTY
 import tachiyomi.core.common.preference.TriState
 import tachiyomi.domain.entries.manga.interactor.GetCustomMangaInfo
-import uy.kohesive.injekt.injectLazy
 import java.io.ObjectStreamException
 import kotlin.time.Instant
 import java.io.Serializable as JavaSerializable
@@ -53,7 +52,7 @@ data class Manga(
     // SY -->
     @kotlinx.serialization.Transient
     private val customMangaInfo = if (favorite) {
-        getCustomMangaInfo.get(id)
+        getCustomMangaInfo?.get(id)
     } else {
         null
     }
@@ -188,7 +187,8 @@ data class Manga(
         )
 
         // SY -->
-        private val getCustomMangaInfo: GetCustomMangaInfo by injectLazy()
+        @Volatile
+        var getCustomMangaInfo: GetCustomMangaInfo? = null
         // SY <--
     }
 
@@ -204,4 +204,16 @@ data class Manga(
             return Json.decodeFromString<Manga>(data)
         }
     }
+}
+
+/**
+ * This entry with the cover URL from [fromSource], a fresh copy from the source, when this entry
+ * isn't in the library and the source reports a cover. Entries outside the library otherwise keep
+ * the cover URL from the first time they were seen, so a source that moves or fixes its covers
+ * keeps showing the old ones. Returns this same instance when nothing changes.
+ */
+fun Manga.withSourceCover(fromSource: Manga): Manga {
+    val sourceCover = fromSource.thumbnailUrl
+    if (favorite || sourceCover.isNullOrBlank() || sourceCover == thumbnailUrl) return this
+    return copy(thumbnailUrl = sourceCover)
 }

@@ -14,6 +14,7 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.PagerConfig
 import eu.kanade.tachiyomi.util.system.hasDisplayCutout
+import kotlinx.serialization.Serializable
 import mihon.app.di.appGraph
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
@@ -23,9 +24,8 @@ import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
 import java.text.NumberFormat
 
-object SettingsReaderScreen : SearchableSettings {
-
-    private fun readResolve(): Any = SettingsReaderScreen
+@Serializable
+data object SettingsReaderScreen : SearchableSettings {
 
     @ReadOnlyComposable
     @Composable
@@ -43,6 +43,11 @@ object SettingsReaderScreen : SearchableSettings {
                     .associate { it.flagValue to stringResource(it.stringRes) }
                     .toMap(),
                 title = stringResource(MR.strings.pref_viewer_type),
+            ),
+            Preference.PreferenceItem.SwitchPreference(
+                preference = readerPref.detectWebtoons,
+                title = stringResource(TLMR.strings.pref_detect_webtoons),
+                subtitle = stringResource(TLMR.strings.pref_detect_webtoons_summary),
             ),
             Preference.PreferenceItem.ListPreference(
                 preference = readerPref.doubleTapAnimSpeed,

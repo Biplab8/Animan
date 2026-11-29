@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.ui.library.anime
 
+import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -34,6 +35,7 @@ import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadCache
 import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadManager
 import eu.kanade.tachiyomi.data.track.TrackStatus
 import eu.kanade.tachiyomi.data.track.TrackerManager
+import eu.kanade.tachiyomi.ui.player.cache.VideoCacheProxy
 import eu.kanade.tachiyomi.util.episode.getNextUnseen
 import eu.kanade.tachiyomi.util.removeBackgrounds
 import eu.kanade.tachiyomi.util.removeCovers
@@ -102,6 +104,7 @@ typealias AnimeLibraryMap = Map<Category, List<AnimeLibraryItem>>
 @ContributesIntoMap(AppScope::class, binding = binding<ViewModel>())
 @Suppress("LargeClass")
 class AnimeLibraryViewModel(
+    private val context: Context,
     private val getLibraryAnime: GetLibraryAnime,
     private val getCategories: GetVisibleAnimeCategories,
     private val getTracksPerAnime: GetTracksPerAnime,
@@ -579,7 +582,8 @@ class AnimeLibraryViewModel(
     }
 
     suspend fun getNextUnseenEpisode(anime: Anime): Episode? {
-        return getEpisodesByAnimeId.await(anime.id).getNextUnseen(anime, downloadManager)
+        return getEpisodesByAnimeId.await(anime.id)
+            .getNextUnseen(anime, preferences.downloadedOnly.get(), downloadManager)
     }
 
     /**
@@ -665,6 +669,10 @@ class AnimeLibraryViewModel(
                     anime = anime.anime,
                     seen = seen,
                 )
+                if (seen) {
+                    val episodeUrls = getEpisodesByAnimeId.await(anime.anime.id).map { it.url }
+                    VideoCacheProxy.clearFinishedEpisodes(context, anime.anime.source, episodeUrls)
+                }
             }
         }
         clearSelection()

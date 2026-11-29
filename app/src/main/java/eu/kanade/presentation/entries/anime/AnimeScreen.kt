@@ -62,8 +62,6 @@ import androidx.compose.ui.util.fastAny
 import androidx.compose.ui.util.fastMap
 import aniyomi.domain.anime.SeasonAnime
 import aniyomi.domain.anime.SeasonDisplayMode
-import cafe.adriel.voyager.navigator.LocalNavigator
-import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.domain.entries.anime.model.episodesFiltered
 import eu.kanade.domain.entries.anime.model.seasonsFiltered
 import eu.kanade.domain.source.service.SourcePreferences
@@ -93,13 +91,14 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadProvider
 import eu.kanade.tachiyomi.data.download.anime.model.AnimeDownload
 import eu.kanade.tachiyomi.source.anime.getNameForAnimeInfo
-import eu.kanade.tachiyomi.ui.browse.anime.extension.details.AnimeSourcePreferencesScreen
 import eu.kanade.tachiyomi.ui.entries.anime.AnimeSeasonItem
 import eu.kanade.tachiyomi.ui.entries.anime.AnimeViewModel
 import eu.kanade.tachiyomi.ui.entries.anime.EpisodeList
 import eu.kanade.tachiyomi.util.system.copyToClipboard
 import kotlinx.coroutines.delay
 import mihon.app.di.appGraph
+import mihon.core.navigation.AnimeSourcePreferencesRoute
+import mihon.core.navigation.LocalNavigator
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.items.episode.model.Episode
@@ -120,9 +119,6 @@ import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
 import tachiyomi.presentation.core.util.shouldExpandFAB
 import tachiyomi.source.local.entries.anime.isLocal
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
-import uy.kohesive.injekt.injectLazy
 import java.util.concurrent.TimeUnit
 import kotlin.time.Instant
 
@@ -170,6 +166,7 @@ fun AnimeScreen(
     onEditInfoClicked: () -> Unit,
     // SY <--
     changeAnimeSkipIntro: (() -> Unit)?,
+    changeAnimeAudioLanguage: (() -> Unit)?,
 
     // For bottom action menu
     onMultiBookmarkClicked: (List<Episode>, bookmarked: Boolean) -> Unit,
@@ -209,9 +206,9 @@ fun AnimeScreen(
         }
     }
 
-    val navigator = LocalNavigator.currentOrThrow
+    val navigator = LocalNavigator.current
     val onSettingsClicked: (() -> Unit)? = {
-        navigator.push(AnimeSourcePreferencesScreen(state.source.id))
+        navigator.push(AnimeSourcePreferencesRoute(state.source.id, state.anime.id))
     }.takeIf { state.source is ConfigurableAnimeSource }
 
     if (!isTabletUi) {
@@ -251,6 +248,7 @@ fun AnimeScreen(
             onEditInfoClicked = onEditInfoClicked,
             // SY <--
             changeAnimeSkipIntro = changeAnimeSkipIntro,
+            changeAnimeAudioLanguage = changeAnimeAudioLanguage,
             onMultiBookmarkClicked = onMultiBookmarkClicked,
             onMultiFillermarkClicked = onMultiFillermarkClicked,
             onMultiMarkAsSeenClicked = onMultiMarkAsSeenClicked,
@@ -306,6 +304,7 @@ fun AnimeScreen(
             onEditCategoryClicked = onEditCategoryClicked,
             onEditIntervalClicked = onEditFetchIntervalClicked,
             changeAnimeSkipIntro = changeAnimeSkipIntro,
+            changeAnimeAudioLanguage = changeAnimeAudioLanguage,
             onMigrateClicked = onMigrateClicked,
             onEditNotesClicked = onEditNotesClicked,
             // SY -->
@@ -382,6 +381,7 @@ private fun AnimeScreenSmallImpl(
     onEditInfoClicked: () -> Unit,
     // SY <--
     changeAnimeSkipIntro: (() -> Unit)?,
+    changeAnimeAudioLanguage: (() -> Unit)?,
     onSettingsClicked: (() -> Unit)?,
 
     // For bottom action menu
@@ -426,8 +426,8 @@ private fun AnimeScreenSmallImpl(
     val listItem = remember(state) { state.episodeListItems }
     val hasFilters = remember(state) {
         when (state.anime.fetchType) {
-            FetchType.Seasons -> state.anime.seasonsFiltered()
-            FetchType.Episodes -> state.anime.episodesFiltered()
+            FetchType.Seasons -> state.anime.seasonsFiltered(state.downloadedOnly)
+            FetchType.Episodes -> state.anime.episodesFiltered(state.downloadedOnly)
         }
     }
 
@@ -502,6 +502,7 @@ private fun AnimeScreenSmallImpl(
                     // KMK <--
                     onClickSettings = onSettingsClicked,
                     changeAnimeSkipIntro = changeAnimeSkipIntro,
+                    changeAnimeAudioLanguage = changeAnimeAudioLanguage,
                     actionModeCounter = selectedEpisodeCount,
                     onCancelActionMode = { onAllEpisodeSelected(false) },
                     onSelectAll = { onAllEpisodeSelected(true) },
@@ -866,6 +867,7 @@ fun AnimeScreenLargeImpl(
     onEditInfoClicked: () -> Unit,
     // SY <--
     changeAnimeSkipIntro: (() -> Unit)?,
+    changeAnimeAudioLanguage: (() -> Unit)?,
     onSettingsClicked: (() -> Unit)?,
 
     // For bottom action menu
@@ -926,8 +928,8 @@ fun AnimeScreenLargeImpl(
     val itemListState = rememberLazyGridState()
     val hasFilters = remember(state) {
         when (state.anime.fetchType) {
-            FetchType.Seasons -> state.anime.seasonsFiltered()
-            FetchType.Episodes -> state.anime.episodesFiltered()
+            FetchType.Seasons -> state.anime.seasonsFiltered(state.downloadedOnly)
+            FetchType.Episodes -> state.anime.episodesFiltered(state.downloadedOnly)
         }
     }
 
@@ -975,6 +977,7 @@ fun AnimeScreenLargeImpl(
                     // KMK <--
                     onClickSettings = onSettingsClicked,
                     changeAnimeSkipIntro = changeAnimeSkipIntro,
+                    changeAnimeAudioLanguage = changeAnimeAudioLanguage,
                     actionModeCounter = selectedChapterCount,
                     onSelectAll = { onAllEpisodeSelected(true) },
                     onInvertSelection = { onInvertSelection() },
@@ -1407,12 +1410,16 @@ private fun LazyGridScope.sharedEpisodeItems(
 
             is EpisodeList.Item -> {
                 // AM (FILE_SIZE) -->
-                var fileSizeAsync: Long? by remember { mutableStateOf(episodeItem.fileSize) }
                 val isEpisodeDownloaded = episodeItem.downloadState == AnimeDownload.State.DOWNLOADED
+                // Keyed on the download state: a deleted or re-downloaded episode has a different file
+                var fileSizeAsync: Long? by remember(episodeItem.id, episodeItem.downloadState) {
+                    mutableStateOf(episodeItem.fileSize)
+                }
                 if (isEpisodeDownloaded && showFileSize && fileSizeAsync == null) {
+                    val context = LocalContext.current
                     LaunchedEffect(episodeItem, Unit) {
                         fileSizeAsync = withIOContext {
-                            animeDownloadProvider.getEpisodeFileSize(
+                            context.appGraph.animeDownloadProvider.getEpisodeFileSize(
                                 episodeItem.episode.name,
                                 episodeItem.episode.url,
                                 episodeItem.episode.scanlator,
@@ -1548,7 +1555,3 @@ private fun Modifier.ignorePadding(gridPadding: Int) = layout { measurable, cons
         placeable.placeRelative(0, 0)
     }
 }
-
-// AM (FILE_SIZE) -->
-private val animeDownloadProvider: AnimeDownloadProvider by injectLazy()
-// <-- AM (FILE_SIZE)

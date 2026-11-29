@@ -10,10 +10,13 @@ import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.items.episode.interactor.GetEpisode
 import tachiyomi.domain.items.episode.model.Episode
 import tachiyomi.domain.source.anime.service.AnimeSourceManager
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 
-data class AnimeDownload(
+/**
+ * One entry of the download queue. Entries are compared by identity: [video] and the other state
+ * change while it downloads, and the downloader keys its running jobs by entry, so a value-based
+ * equality made a download with a newly picked video look like another one and start it again.
+ */
+class AnimeDownload(
     val source: AnimeHttpSource,
     val anime: Anime,
     val episode: Episode,
@@ -70,9 +73,9 @@ data class AnimeDownload(
     companion object {
         suspend fun fromEpisodeId(
             episodeId: Long,
-            getEpisode: GetEpisode = Injekt.get(),
-            getAnimeById: GetAnime = Injekt.get(),
-            sourceManager: AnimeSourceManager = Injekt.get(),
+            getEpisode: GetEpisode,
+            getAnimeById: GetAnime,
+            sourceManager: AnimeSourceManager,
         ): AnimeDownload? {
             val episode = getEpisode.await(episodeId) ?: return null
             val anime = getAnimeById.await(episode.animeId) ?: return null
