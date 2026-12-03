@@ -1198,7 +1198,7 @@ class MangaViewModel(
             TriState.ENABLED_IS -> Manga.CHAPTER_SHOW_MAIN
             TriState.ENABLED_NOT -> Manga.CHAPTER_SHOW_SUB
         }
-        screenModelScope.launchNonCancellable {
+        viewModelScope.launchNonCancellable {
             val newFlags = manga.chapterFlags and Manga.CHAPTER_MAIN_MASK.inv() or flag
             updateManga.await(MangaUpdate(manga.id) { chapterFlags = newFlags })
         }
