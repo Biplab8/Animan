@@ -71,6 +71,8 @@ class AnimeDownloadManager(
 
     fun downloaderStart() = downloader.start()
     fun downloaderStop(reason: String? = null) = downloader.stop(reason)
+    fun downloaderSetHolds(holds: AnimeDownloadConditions.Holds) = downloader.setHolds(holds)
+    fun pendingDownloads() = downloader.pendingDownloads()
 
     val isDownloaderRunning
         get() = AnimeDownloadJob.isRunningFlow(context)
@@ -86,6 +88,29 @@ class AnimeDownloadManager(
         } else {
             AnimeDownloadJob.start(context)
         }
+    }
+
+    /**
+     * Retries failed [downloads] and starts the downloader if needed.
+     *
+     * @param video one of the episode's other videos, as its hoster listed it, to retry with.
+     * @param videoLabel how [video] is shown in the queue.
+     */
+    fun retryDownloads(downloads: List<AnimeDownload>, video: Video? = null, videoLabel: String? = null) {
+        // A download can be removed from the queue while the user picks a video for it
+        val queue = queueState.value
+        val failed = downloads.filter { it.failure != null && it in queue }
+        if (failed.isEmpty()) return
+        downloader.retry(failed, video, videoLabel)
+        startDownloads()
+    }
+
+    /**
+     * Retries every failed download in the queue and starts the downloader.
+     */
+    fun retryFailedAndStartDownloads() {
+        downloader.retry(queueState.value.filter { it.failure != null })
+        startDownloads()
     }
 
     /**
@@ -117,6 +142,7 @@ class AnimeDownloadManager(
         val existingDownload = getQueuedDownloadOrNull(episodeId)
         // If not in queue try to start a new download
         val toAdd = existingDownload ?: downloadFromEpisodeId(episodeId) ?: return
+        if (existingDownload?.failure != null) downloader.retry(listOf(existingDownload))
         queueState.value.toMutableList().apply {
             existingDownload?.let { remove(it) }
             add(0, toAdd)
@@ -149,6 +175,7 @@ class AnimeDownloadManager(
      * @param episodes the list of episodes to enqueue.
      * @param autoStart whether to start the downloader after enqueuing the episodes.
      * @param alt whether to use the alternative downloader
+     * @param automatic whether the library update queues them, see [AnimeDownload.automatic].
      */
     fun downloadEpisodes(
         anime: Anime,
@@ -156,9 +183,10 @@ class AnimeDownloadManager(
         autoStart: Boolean = true,
         alt: Boolean = false,
         video: Video? = null,
+        automatic: Boolean = false,
     ) {
         val filteredEpisodes = getEpisodesToDownload(episodes)
-        downloader.queueEpisodes(anime, filteredEpisodes, autoStart, alt, video)
+        downloader.queueEpisodes(anime, filteredEpisodes, autoStart, alt, video, automatic)
     }
 
     /**
@@ -197,7 +225,7 @@ class AnimeDownloadManager(
 
         return Video(
             videoUrl = file.uri.toString(),
-            videoTitle = "download: " + file.uri.toString(),
+            videoTitle = DOWNLOADED_VIDEO_TITLE_PREFIX + file.uri.toString(),
             initialized = true,
         ).apply { status = Video.State.READY }
     }
@@ -511,4 +539,9 @@ class AnimeDownloadManager(
                     .asFlow(),
             )
         }
+
+    companion object {
+        /** Starts the title of the video [buildVideo] makes for a downloaded episode. */
+        const val DOWNLOADED_VIDEO_TITLE_PREFIX = "download: "
+    }
 }

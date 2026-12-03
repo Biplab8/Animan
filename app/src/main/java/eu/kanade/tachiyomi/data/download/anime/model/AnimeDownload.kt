@@ -22,6 +22,11 @@ class AnimeDownload(
     val episode: Episode,
     val changeDownloader: Boolean = false,
     var video: Video? = null,
+    /**
+     * Whether the library update queued it as a new episode, so that the auto-download
+     * restrictions apply to it (see [eu.kanade.tachiyomi.data.download.anime.AnimeDownloadConditions]).
+     */
+    val automatic: Boolean = false,
 ) : ProgressListener {
 
     @Transient
@@ -35,6 +40,57 @@ class AnimeDownload(
             _statusFlow.value = status
         }
 
+    /** How [video] is shown in the queue when it was picked from the episode's videos. */
+    @Transient
+    var videoLabel: String? = null
+
+    /**
+     * The videos that failed before the user picked another one to retry with, so they stay
+     * listed as failed and aren't offered again.
+     */
+    @Transient
+    var earlierFailedVideos: List<String> = emptyList()
+
+    @Transient
+    private val _failureFlow = MutableStateFlow<Failure?>(null)
+
+    /**
+     * Why the download failed. Set along with the ERROR state when the download gave up, and null
+     * when it was only interrupted (paused, network lost), which starts again with the queue. A
+     * failed download stays failed until it's retried.
+     */
+    @Transient
+    val failureFlow = _failureFlow.asStateFlow()
+    var failure: Failure?
+        get() = _failureFlow.value
+        set(value) {
+            _failureFlow.value = value
+        }
+
+    /**
+     * Queues the failed download again. With [video], one of the episode's other videos picked by
+     * the user, the videos that failed so far stay listed as failed; without it, the download
+     * starts over.
+     *
+     * @param videoLabel how [video] is shown in the queue.
+     */
+    fun resetForRetry(video: Video? = null, videoLabel: String? = null) {
+        earlierFailedVideos = if (video != null) failure?.failedVideos.orEmpty() else emptyList()
+        if (video != null) {
+            this.video = video
+            this.videoLabel = videoLabel
+        }
+        failure = null
+        progress = 0
+        status = State.QUEUE
+    }
+
+    /**
+     * @property reason the last error.
+     * @property failedVideos the videos that failed, in the order they were tried.
+     */
+    data class Failure(val reason: String, val failedVideos: List<String>)
+
     @Transient
     private val progressStateFlow = MutableStateFlow(0)
 
@@ -44,6 +100,50 @@ class AnimeDownload(
         get() = progressStateFlow.value
         set(value) {
             progressStateFlow.value = value
+        }
+
+    @Transient
+    private val transferStateFlow = MutableStateFlow<Transfer?>(null)
+
+    /**
+     * The latest raw progress report of the running download attempt, or null before its first
+     * report. Each attempt starts over from null. The download queue derives speed and time left
+     * from consecutive reports.
+     */
+    @Transient
+    val transferFlow = transferStateFlow.asStateFlow()
+    var transfer: Transfer?
+        get() = transferStateFlow.value
+        set(value) {
+            transferStateFlow.value = value
+        }
+
+    /**
+     * Cumulative progress of one download attempt at [atMs] (`SystemClock.elapsedRealtime`).
+     * [totalBytes] and [durationMs] are null when unknown, e.g. HLS has no total size and a stream
+     * without a known duration has neither.
+     */
+    data class Transfer(
+        val atMs: Long,
+        val bytes: Long,
+        val totalBytes: Long?,
+        val mediaMs: Long,
+        val durationMs: Long?,
+    )
+
+    @Transient
+    private val activeStateFlow = MutableStateFlow(false)
+
+    /**
+     * Whether the downloader is working on this download, including the time spent finding a
+     * working video before it starts transferring (status is still QUEUE then).
+     */
+    @Transient
+    val activeFlow = activeStateFlow.asStateFlow()
+    var active: Boolean
+        get() = activeStateFlow.value
+        set(value) {
+            activeStateFlow.value = value
         }
 
     /**

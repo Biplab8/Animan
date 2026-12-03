@@ -103,8 +103,11 @@ import eu.kanade.tachiyomi.ui.player.settings.GesturePreferences
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
 import eu.kanade.tachiyomi.ui.player.utils.AniSkipApi
 import eu.kanade.tachiyomi.ui.player.utils.AudioLanguageTarget
+import eu.kanade.tachiyomi.ui.player.utils.ChapterSkipMode
+import eu.kanade.tachiyomi.ui.player.utils.ChapterSkipPlanner
 import eu.kanade.tachiyomi.ui.player.utils.ChapterUtils.Companion.getStringRes
 import eu.kanade.tachiyomi.ui.player.utils.LanguageTags
+import eu.kanade.tachiyomi.ui.player.utils.PlaybackStallDetector
 import eu.kanade.tachiyomi.ui.player.utils.SubtitlesForAudio
 import eu.kanade.tachiyomi.ui.player.utils.TrackSelect
 import eu.kanade.tachiyomi.ui.player.utils.applyVideoAspect
@@ -168,6 +171,7 @@ import tachiyomi.domain.source.anime.service.AnimeSourceManager
 import tachiyomi.domain.track.anime.interactor.GetAnimeTracks
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
+import tachiyomi.i18n.tail.TLMR
 import tachiyomi.source.local.entries.anime.isLocal
 import tachiyomi.source.local.image.anime.LocalAnimeBackgroundManager
 import tachiyomi.source.local.image.anime.LocalAnimeCoverManager
@@ -177,6 +181,7 @@ import java.io.InputStream
 import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.math.ceil
 import kotlin.time.Duration.Companion.seconds
 private const val NETWORK_STREAM_ANIME_ID = Long.MIN_VALUE + 101
 private const val NETWORK_STREAM_EPISODE_ID = Long.MIN_VALUE + 102
@@ -189,6 +194,9 @@ private const val REMEMBERED_VIDEO = -2
 
 // Leaves several minutes of a regular episode to get the next one ready.
 private const val PRELOAD_NEXT_EPISODE_PROGRESS = 0.75
+
+// A video with no playback progress for this long counts as failed.
+private const val STALL_TIMEOUT_SECONDS = 30
 
 @AssistedInject
 class PlayerViewModel(
@@ -727,6 +735,7 @@ class PlayerViewModel(
     }
 
     fun updatePlayBackPos(pos: Float) {
+        stallDetector.onPosition(pos)
         onSecondReached(pos.toInt(), duration.value.toInt())
         _pos.update { pos }
     }
@@ -1172,6 +1181,7 @@ class PlayerViewModel(
         _hosterList.update { _ -> emptyList() }
         _hosterExpandedList.update { _ -> emptyList() }
         _selectedHosterVideoIndex.update { _ -> Pair(-1, -1) }
+        stopStallWatchdog()
         thumbnailTileCache.clear()
         thumbnailFetchJob?.cancel()
         lastThumbnailFetch = 0L
@@ -1985,9 +1995,69 @@ class PlayerViewModel(
     /**
      * Called by the activity right before it hands a video to mpv, so errors reported for the
      * previous file can be told apart from the new one.
+     *
+     * @return the [playbackId] of the new video.
      */
-    fun onVideoHandedToPlayer() {
-        playbackId++
+    fun onVideoHandedToPlayer(): Int = synchronized(stallDetector) {
+        stallWatchdogJob?.cancel()
+        // Before mpv gets the file, so its first playback restart is never missed
+        stallDetector.start()
+        ++playbackId
+    }
+
+    // Guarded by stallDetector: videos are handed to mpv from the main and IO threads.
+    private var stallWatchdogJob: Job? = null
+    private val stallDetector = PlaybackStallDetector(STALL_TIMEOUT_SECONDS)
+
+    /**
+     * Watches the video handed to mpv as [playbackId]. A dead stream doesn't always end with an
+     * error: mpv can keep waiting for data while the player sits at the start. A video that shows
+     * no playback progress for [STALL_TIMEOUT_SECONDS] is stopped and handled like a playback
+     * error.
+     */
+    fun startStallWatchdog(playbackId: Int) {
+        if (!playerPreferences.switchOnFailure().get()) return
+        synchronized(stallDetector) {
+            // A newer video was handed to mpv in the meantime
+            if (playbackId != this.playbackId) return
+            stallWatchdogJob?.cancel()
+            stallWatchdogJob = viewModelScope.launch {
+                while (stallDetector.isActive) {
+                    delay(1.seconds)
+                    // The player pauses itself while a video loads; only a pause after that is the user's
+                    val pausedByUser = (paused.value && !isLoadingEpisode.value) || isCasting.value
+                    if (stallDetector.tick(pausedByUser)) {
+                        eventChannel.trySend(Event.StopPlayback(playbackId))
+                        onPlaybackError(
+                            playbackId,
+                            context.stringResource(TLMR.strings.player_video_stalled, STALL_TIMEOUT_SECONDS),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopStallWatchdog() {
+        synchronized(stallDetector) {
+            stallWatchdogJob?.cancel()
+            stallDetector.stop()
+        }
+    }
+
+    /** The player went to the background (not picture-in-picture), where mpv is paused. */
+    fun suspendStallWatchdog() {
+        stallDetector.suspend()
+    }
+
+    fun resumeStallWatchdog() {
+        stallDetector.resume()
+    }
+
+    /** mpv is ready to play the video handed to it as [playbackId] from [position], after loading it or a seek. */
+    fun onPlaybackRestart(playbackId: Int, position: Float) {
+        if (playbackId != this.playbackId) return
+        stallDetector.onPlaybackRestart(position)
     }
 
     /**
@@ -1998,6 +2068,7 @@ class PlayerViewModel(
     fun onPlaybackError(playbackId: Int, message: String) {
         if (playbackId != this.playbackId || playbackId == failedPlaybackId) return
         failedPlaybackId = playbackId
+        stopStallWatchdog()
         eventChannel.trySend(Event.ShowToast(message))
 
         val (hosterIdx, videoIdx) = _selectedHosterVideoIndex.value
@@ -2316,6 +2387,9 @@ class PlayerViewModel(
         val progress = playerPreferences.progressPreference().get()
         val shouldTrack = !incognitoMode || hasTrackers
         if (seconds >= totalSeconds * progress && shouldTrack) {
+            // Mark it seen now: saveWatchingProgress() below persists the flag from its own
+            // coroutine, which can run before updateEpisodeProgressOnComplete() sets it
+            if (!isNetworkStreamSession) currentEp.seen = true
             viewModelScope.launchNonCancellable {
                 updateEpisodeProgressOnComplete(currentEp)
             }
@@ -2739,54 +2813,115 @@ class PlayerViewModel(
         return null
     }
 
-    val introSkipEnabled = playerPreferences.enableSkipIntro().get()
-    private val autoSkip = playerPreferences.autoSkipIntro().get()
-    private val netflixStyle = playerPreferences.enableNetflixStyleIntroSkip().get()
+    /** Whether openings or endings are handled at all; AniSkip is only queried when they are. */
+    val introSkipEnabled: Boolean
+        get() = playerPreferences.openingSkipMode().get() != ChapterSkipMode.Off ||
+            playerPreferences.endingSkipMode().get() != ChapterSkipMode.Off
 
-    private val defaultWaitingTime = playerPreferences.waitingTimeIntroSkip().get()
-    var waitingSkipIntro = defaultWaitingTime
+    private val chapterSkipPlanner = ChapterSkipPlanner()
+
+    private fun plannerChapters() = chapters.value.map {
+        ChapterSkipPlanner.Chapter(start = it.start, type = it.chapterType, name = it.name)
+    }
 
     fun setChapter(position: Float) {
-        getCurrentChapter(position)?.let { (chapterIndex, chapter) ->
+        getCurrentChapter(position)?.let { (_, chapter) ->
             if (currentChapter.value != chapter) {
                 _currentChapter.update { _ -> chapter }
             }
+        }
 
-            if (!introSkipEnabled) {
-                return
-            }
+        // Chapters and positions can still belong to the previous video while one is loading
+        if (isLoadingEpisode.value) return
 
-            if (chapter.chapterType == ChapterType.Other) {
-                _skipIntroText.update { _ -> null }
-                waitingSkipIntro = defaultWaitingTime
-            } else {
-                val nextChapterPos = chapters.value.getOrNull(chapterIndex + 1)?.start ?: pos.value
+        val action = chapterSkipPlanner.onPosition(
+            episodeKey = currentEpisode.value?.id,
+            position = position,
+            duration = duration.value,
+            chapters = plannerChapters(),
+            settings = ChapterSkipPlanner.Settings(
+                openingMode = playerPreferences.openingSkipMode().get(),
+                endingMode = playerPreferences.endingSkipMode().get(),
+                countdownSeconds = playerPreferences.waitingTimeIntroSkip().get(),
+                hasNextEpisode = hasNextEpisode.value,
+            ),
+        )
+        applyChapterSkipAction(action)
+    }
 
-                if (netflixStyle) {
-                    // show a toast with the seconds before the skip
-                    if (waitingSkipIntro == defaultWaitingTime) {
-                        eventChannel.trySend(
-                            Event.ShowToast(
-                                "Skip Intro: ${context.stringResource(
-                                    AYMR.strings.player_aniskip_dontskip_toast,
-                                    chapter.name,
-                                    waitingSkipIntro,
-                                )}",
-                            ),
+    fun onSkipIntro() {
+        if (isLoadingEpisode.value) return
+        applyChapterSkipAction(
+            chapterSkipPlanner.onButtonPressed(
+                position = pos.value,
+                duration = duration.value,
+                chapters = plannerChapters(),
+            ),
+        )
+    }
+
+    private fun applyChapterSkipAction(action: ChapterSkipPlanner.Action) {
+        when (action) {
+            ChapterSkipPlanner.Action.None -> _skipIntroText.update { _ -> null }
+
+            is ChapterSkipPlanner.Action.ShowSkipButton -> updateSkipIntroButton(action.chapter.type)
+
+            is ChapterSkipPlanner.Action.CountingDown -> {
+                if (action.started) {
+                    val text = if (action.playNext) {
+                        context.stringResource(
+                            TLMR.strings.player_ending_play_next_toast,
+                            action.chapter.name,
+                            action.secondsLeft,
+                        )
+                    } else {
+                        context.stringResource(
+                            AYMR.strings.player_aniskip_dontskip_toast,
+                            action.chapter.name,
+                            action.secondsLeft,
                         )
                     }
-                    showSkipIntroButton(chapter, nextChapterPos, waitingSkipIntro)
-                    waitingSkipIntro--
-                } else if (autoSkip) {
-                    seekToWithText(
-                        seekValue = nextChapterPos.toInt(),
-                        text = context.stringResource(AYMR.strings.player_intro_skipped, chapter.name),
-                    )
+                    eventChannel.trySend(Event.ShowToast(text))
+                }
+                _skipIntroText.update { _ -> context.stringResource(AYMR.strings.player_aniskip_dontskip) }
+            }
+
+            is ChapterSkipPlanner.Action.SkipTo -> {
+                updateSkipIntroButton(action.chapter.type)
+                seekToWithText(
+                    // Seek to whole seconds, so round up to land past the chapter's start
+                    seekValue = ceil(action.position).toInt(),
+                    text = context.stringResource(AYMR.strings.player_aniskip_skip, action.chapter.name),
+                )
+            }
+
+            is ChapterSkipPlanner.Action.EndOfEpisode -> {
+                if (playerPreferences.autoplayEnabled().get() && hasNextEpisode.value) {
+                    playNextEpisodeAfterEnding()
                 } else {
-                    updateSkipIntroButton(chapter.chapterType)
+                    updateSkipIntroButton(action.chapter.type)
+                    // Let the video end; mpv keeps the last frame (keep-open)
+                    seekToWithText(
+                        seekValue = duration.value.toInt(),
+                        text = context.stringResource(AYMR.strings.player_aniskip_skip, action.chapter.name),
+                    )
                 }
             }
+
+            is ChapterSkipPlanner.Action.PlayNext -> playNextEpisodeAfterEnding()
         }
+    }
+
+    /**
+     * The rest of the episode is the ending: handle it as reaching the end of the video (marks the
+     * episode seen with the usual progress threshold) and start the next one, as autoplay does.
+     */
+    private fun playNextEpisodeAfterEnding() {
+        // Don't leave "Skip Ending" up while the next episode loads
+        _skipIntroText.update { _ -> null }
+        val totalSeconds = duration.value.toInt()
+        if (totalSeconds > 0) onSecondReached(totalSeconds, totalSeconds)
+        changeEpisode(previous = false, autoPlay = true)
     }
 
     private fun updateSkipIntroButton(chapterType: ChapterType) {
@@ -2799,39 +2934,6 @@ class PlayerViewModel(
                     context.stringResource(skipButtonString),
                 )
             }
-        }
-    }
-
-    private fun showSkipIntroButton(chapter: IndexedSegment, nextChapterPos: Float, waitingTime: Int) {
-        if (waitingTime > -1) {
-            if (waitingTime > 0) {
-                _skipIntroText.update { _ -> context.stringResource(AYMR.strings.player_aniskip_dontskip) }
-            } else {
-                seekToWithText(
-                    seekValue = nextChapterPos.toInt(),
-                    text = context.stringResource(AYMR.strings.player_aniskip_skip, chapter.name),
-                )
-            }
-        } else {
-            // when waitingTime is -1, it means that the user cancelled the skip
-            updateSkipIntroButton(chapter.chapterType)
-        }
-    }
-
-    fun onSkipIntro() {
-        getCurrentChapter()?.let { (chapterIndex, chapter) ->
-            // this stops the counter
-            if (waitingSkipIntro > 0 && netflixStyle) {
-                waitingSkipIntro = -1
-                return
-            }
-
-            val nextChapterPos = chapters.value.getOrNull(chapterIndex + 1)?.start ?: pos.value
-
-            seekToWithText(
-                seekValue = nextChapterPos.toInt(),
-                text = context.stringResource(AYMR.strings.player_aniskip_skip, chapter.name),
-            )
         }
     }
 
@@ -2852,6 +2954,9 @@ class PlayerViewModel(
         data class ShowToast(val text: String) : Event()
         data class ChangeEpisode(val episodeId: Long, val autoPlay: Boolean) : Event()
         data class SetVideo(val video: Video) : Event()
+
+        /** Stops the video handed to mpv as [playbackId], unless another one replaced it already. */
+        data class StopPlayback(val playbackId: Int) : Event()
         data class SetKeyboardVisibility(val visible: Boolean?) : Event()
     }
 }
