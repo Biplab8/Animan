@@ -49,6 +49,7 @@ fun ChapterSettingsDialog(
     manga: Manga? = null,
     onDownloadFilterChanged: (TriState) -> Unit,
     onUnreadFilterChanged: (TriState) -> Unit,
+    onMainChapterFilterClicked: (() -> Unit) = {},
     onBookmarkedFilterChanged: (TriState) -> Unit,
     scanlatorFilterActive: Boolean,
     onScanlatorFilterClicked: (() -> Unit),

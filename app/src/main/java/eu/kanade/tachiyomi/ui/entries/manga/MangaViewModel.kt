@@ -1198,9 +1198,9 @@ class MangaViewModel(
             TriState.ENABLED_IS -> Manga.CHAPTER_SHOW_MAIN
             TriState.ENABLED_NOT -> Manga.CHAPTER_SHOW_SUB
         }
-        coroutineScope.launchNonCancellable {
+        screenModelScope.launchNonCancellable {
             val newFlags = manga.chapterFlags and Manga.CHAPTER_MAIN_MASK.inv() or flag
-            updateManga.awaitUpdateChapterFlags(manga.id, newFlags)
+            updateManga.await(MangaUpdate(manga.id) { chapterFlags = newFlags })
         }
     }
 
@@ -1559,7 +1559,7 @@ class MangaViewModel(
                 val bookmarkedFilter = manga.bookmarkedFilter
                 return asSequence()
                     .filter { (chapter) -> applyFilter(unreadFilter) { !chapter.read } }
-                    .filter { (chapter) -> applyFilter(mainChapterFilter) { chapter.chapterNumber % 1f == 0f } }
+                    .filter { (chapter) -> applyFilter(mainChapterFilter) { chapter.chapterNumber % 1.0 == 0.0 } }
                     .filter { (chapter) -> applyFilter(bookmarkedFilter) { chapter.bookmark } }
                     .filter { applyFilter(downloadedFilter) { it.isDownloaded || isLocalManga } }
                     .sortedWith { (chapter1), (chapter2) ->
