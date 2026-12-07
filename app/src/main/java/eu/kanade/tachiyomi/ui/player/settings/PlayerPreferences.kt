@@ -5,6 +5,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import eu.kanade.tachiyomi.ui.player.PlayerOrientation
 import eu.kanade.tachiyomi.ui.player.VideoAspect
+import eu.kanade.tachiyomi.ui.player.cast.CastBackend
 import eu.kanade.tachiyomi.ui.player.utils.ChapterSkipMode
 import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.core.common.preference.getEnum
@@ -23,6 +24,7 @@ class PlayerPreferences(
         "pref_default_player_orientation_type_key",
         PlayerOrientation.SensorLandscape,
     )
+    fun autoPortraitVerticalVideos() = preferenceStore.getBoolean("pref_auto_portrait_vertical_videos", true)
 
     /** Skip the forced rotation on near-square screens, like an unfolded foldable. */
     fun keepOrientationOnNearSquareScreens() = preferenceStore.getBoolean(
@@ -61,6 +63,7 @@ class PlayerPreferences(
     fun preloadNextEpisode() = preferenceStore.getBoolean("pref_preload_next_episode", true)
     fun clearVideoCacheWhenDone() = preferenceStore.getBoolean("pref_clear_video_cache_when_done", true)
     fun fastVideoStart() = preferenceStore.getBoolean("pref_fast_video_start", true)
+    fun retryFailedVideoParts() = preferenceStore.getBoolean("pref_retry_failed_video_parts", true)
 
     // Display
 
@@ -108,6 +111,7 @@ class PlayerPreferences(
 
     /** Height of the cast button between the top (-1) and the bottom (1) of the space it can use. */
     fun castBubbleVerticalBias() = preferenceStore.getFloat("pref_cast_bubble_vertical_bias", 0f)
+    fun castBackend() = preferenceStore.getEnum("pref_cast_backend", CastBackend.AUTO)
 
     fun alwaysUseExternalPlayer() = preferenceStore.getBoolean(
         "pref_always_use_external_player",

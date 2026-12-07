@@ -34,13 +34,16 @@ class CastMediaBuilder(
     private val port by lazy { prefserver.port().get() }
     private val torrentServerApi get() = appGraph.torrentServerApi
     private val torrentServerUtils get() = appGraph.torrentServerUtils
+    private val hlsFormatProbe by lazy { HlsFormatProbe(appGraph.networkHelper.client) }
 
     suspend fun buildMediaInfo(video: Video): MediaInfo = withContext(Dispatchers.IO) {
         var videoUrl = video.videoUrl
         logcat(LogPriority.DEBUG) { "Video URL: $videoUrl" }
 
         videoUrl = when {
-            videoUrl.startsWith("content://") -> formatUrlForCast(getLocalServerUrl(videoUrl))
+            // Downloads are content:// or file:// URIs, which the receiver cannot open.
+            videoUrl.startsWith("content://") || videoUrl.startsWith("file:") ->
+                formatUrlForCast(getLocalServerUrl(videoUrl))
 
             videoUrl.startsWith(
                 "magnet",
@@ -54,7 +57,7 @@ class CastMediaBuilder(
         }
 
         val contentType = when {
-            videoUrl.contains(".m3u8") -> "application/x-mpegURL"
+            videoUrl.contains(".m3u8") -> HLS_CONTENT_TYPE
             videoUrl.contains(".mpd") -> "application/dash+xml"
             else -> "video/mp4"
         }
@@ -62,6 +65,13 @@ class CastMediaBuilder(
         MediaInfo.Builder(videoUrl)
             .setContentType(contentType)
             .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+            .apply {
+                if (contentType == HLS_CONTENT_TYPE) {
+                    val formats = hlsFormatProbe.formatsOf(videoUrl)
+                    setHlsSegmentFormat(formats.audio)
+                    setHlsVideoSegmentFormat(formats.video)
+                }
+            }
             .addMetadata(video)
             .addTracks(video)
             .setStreamDuration((viewModel.mpv.getPropertyInt("duration") ?: 0).toLong() * 1000)
@@ -164,3 +174,5 @@ class CastMediaBuilder(
         return "127.0.0.1"
     }
 }
+
+private const val HLS_CONTENT_TYPE = "application/x-mpegURL"

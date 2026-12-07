@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.ui.player.cache
 
 import android.content.Context
+import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
 import fi.iki.elonen.NanoHTTPD
 import logcat.LogPriority
@@ -36,6 +37,7 @@ class VideoCacheProxy(
     val store: VideoCacheStore,
     private val prefetchEnabled: () -> Boolean = { true },
     private val cachingEnabled: () -> Boolean = { true },
+    private val retryFailedParts: () -> Boolean = { false },
     private val host: String = LOCALHOST,
 ) {
     // Only URLs carrying this token are served, other apps can't use the proxy as a relay.
@@ -175,6 +177,7 @@ class VideoCacheProxy(
                         openUpstream(url, forwardedHeaders, offset, cachedInfo.length, resource)
                     },
                     onEndReached = onEndReached,
+                    retryDelaysMillis = retryDelays(),
                 )
                 return rangeResponse(stream, cachedInfo, start, range)
             }
@@ -246,6 +249,7 @@ class VideoCacheProxy(
                 openUpstream = { offset -> openUpstream(url, forwardedHeaders, offset, length, resource) },
                 upstream = UpstreamBody(upstream.body.byteStream(), blockStart),
                 onEndReached = onEndReached,
+                retryDelaysMillis = retryDelays(),
             )
             return rangeResponse(stream, info, start, range)
         }
@@ -366,6 +370,9 @@ class VideoCacheProxy(
     }
 
     // Only remembered here: a playlist lists many segments that may never be cached.
+    // Short enough that the player, which gives up on a silent connection after 10 s, is still waiting.
+    private fun retryDelays(): List<Long> = if (retryFailedParts()) RETRY_DELAYS_MILLIS else emptyList()
+
     private fun registerOwner(url: HttpUrl, owner: String) {
         synchronized(resourceOwners) { resourceOwners[url.toString()] = owner }
     }
@@ -404,6 +411,7 @@ class VideoCacheProxy(
             end,
             { openUpstream(url, headers, it, length, resource, httpClient) },
             upstream,
+            retryDelaysMillis = retryDelays(),
         )
             .use { stream ->
                 val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -525,7 +533,10 @@ class VideoCacheProxy(
     private fun forwardedHeaders(requestHeaders: Map<String, String>): Headers {
         val builder = Headers.Builder()
         requestHeaders.forEach { (name, value) ->
-            if (name.lowercase() !in NOT_FORWARDED_HEADERS) builder.add(name, value)
+            val lowercaseName = name.lowercase()
+            val dropped = lowercaseName in NOT_FORWARDED_HEADERS ||
+                (host != LOCALHOST && lowercaseName in CAST_DEVICE_HEADERS)
+            if (!dropped) builder.add(name, value)
         }
         // Compressed bodies don't map to byte ranges.
         builder["Accept-Encoding"] = "identity"
@@ -561,6 +572,10 @@ class VideoCacheProxy(
         private const val HLS_MIME_TYPE = "application/vnd.apple.mpegurl"
         private const val DEFAULT_MIME_TYPE = "application/octet-stream"
         private val UNSAFE_FILE_NAME_CHARS = Regex("[^A-Za-z0-9._-]")
+
+        // Hosts like Voe answer 403 to a cast device's user agent (CrKey), so the receiver's own
+        // identity is never passed on; the source's headers or the app's user agent go instead.
+        private val CAST_DEVICE_HEADERS = setOf("user-agent", "origin", "referer", "cookie")
 
         // NanoHTTPD adds remote-addr and http-client-ip; the rest are about the local connection.
         private val NOT_FORWARDED_HEADERS = setOf(
@@ -691,6 +706,7 @@ class VideoCacheProxy(
                 shared.store,
                 shared.prefetchEnabled,
                 shared.cachingEnabled,
+                shared.retryFailedParts,
                 host = lanAddress,
             )
                 .also { castInstance = it }
@@ -716,18 +732,23 @@ class VideoCacheProxy(
             val client = OkHttpClient.Builder()
                 .dns(graph.networkHelper.client.dns)
                 .connectTimeout(30, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
+                // Under the player's 10 s network timeout, so a stalled download is resumed by the
+                // proxy before the player drops the segment.
+                .readTimeout(8, TimeUnit.SECONDS)
+                .addInterceptor(UserAgentInterceptor(graph.networkHelper::defaultUserAgentProvider))
                 .build()
             return VideoCacheProxy(
                 client = client,
                 store = sharedStore(context),
                 prefetchEnabled = { preferences.prefetchVideoSegments().get() },
                 cachingEnabled = { preferences.videoCacheEnabled() && !graph.basePreferences.incognitoMode.get() },
+                retryFailedParts = { preferences.retryFailedVideoParts().get() },
             )
         }
 
         private fun PlayerPreferences.videoCacheEnabled() = videoCacheMaxMegabytes().get() > 0
 
         private const val BYTES_PER_MEGABYTE = 1024L * 1024
+        private val RETRY_DELAYS_MILLIS = listOf(500L, 1_000L, 2_000L)
     }
 }

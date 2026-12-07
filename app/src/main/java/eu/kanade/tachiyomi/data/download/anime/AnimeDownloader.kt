@@ -42,6 +42,8 @@ import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.storage.renameToOrCopy
 import eu.kanade.tachiyomi.util.storage.toFFmpegString
 import eu.kanade.tachiyomi.util.system.copyToClipboard
+import eu.kanade.tachiyomi.util.system.isCharging
+import eu.kanade.tachiyomi.util.system.networkStateFlow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -88,6 +90,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToLong
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * This class is the one in charge of downloading episodes.
@@ -112,6 +115,7 @@ class AnimeDownloader(
     private val notifier: AnimeDownloadNotifier,
     private val preferences: DownloadPreferences,
     private val setEpisodeSegments: SetEpisodeSegments,
+    private val issueLog: AnimeDownloadIssueLog,
 ) {
     /**
      * Queue where active downloads are kept.
@@ -147,6 +151,9 @@ class AnimeDownloader(
      */
     private val holds = MutableStateFlow(AnimeDownloadConditions.Holds.NONE)
 
+    /** Episodes the library update queued that downloaded since the last summary notification. */
+    private val automaticDownloaded = mutableListOf<AnimeDownload>()
+
     /**
      * Job object for download queue management
      */
@@ -171,6 +178,44 @@ class AnimeDownloader(
      */
     suspend fun awaitQueueRestored() {
         restoreJob.join()
+    }
+
+    init {
+        resumeWhenNetworkReturns()
+    }
+
+    /**
+     * Resumes held downloads as soon as the network lets one of them run. The download job is also
+     * scheduled to resume with WorkManager constraints, but WorkManager can run it minutes late,
+     * e.g. under battery optimizations, so a short Wi-Fi drop left the queue paused for a while.
+     * Each network change is checked against the same [AnimeDownloadConditions] the job holds
+     * downloads by, including a change from a metered to an unmetered network, and a change of the
+     * download restrictions. Charging is left to the job's WorkManager constraints.
+     * [AnimeDownloadJob.retryHeld] does nothing unless a resume is scheduled and the job isn't running.
+     */
+    private fun resumeWhenNetworkReturns() {
+        scope.launchIO {
+            combine(
+                context.networkStateFlow(),
+                preferences.downloadOnlyOverWifi.changes(),
+                preferences.autoDownloadDeviceRestrictions.changes(),
+                ::Triple,
+            ).collectLatest { (network, onlyOnWifi, restrictions) ->
+                if (!network.isOnline) return@collectLatest
+                // A network that comes and goes is waited out: collectLatest cancels this delay
+                delay(NETWORK_RESUME_DELAY)
+                if (isRunning) return@collectLatest
+                val holds = AnimeDownloadConditions(onlyOnWifi, restrictions).holds(
+                    AnimeDownloadConditions.DeviceState(
+                        isOnline = network.isOnline,
+                        isWifi = network.isWifi,
+                        isUnmetered = network.isUnmetered,
+                        isCharging = context.isCharging(),
+                    ),
+                )
+                if (pendingDownloads().any { holds.of(it.automatic) == null }) AnimeDownloadJob.retryHeld(context)
+            }
+        }
     }
 
     /**
@@ -269,6 +314,8 @@ class AnimeDownloader(
         internalClearQueue()
         episodeIds.forEach(ffmpegOutputCache::delete)
         notifier.dismissProgress()
+        // The new episodes that did download before the rest were cancelled
+        notifyAutomaticDownloadsIfDone()
     }
 
     /**
@@ -365,6 +412,7 @@ class AnimeDownloader(
 
             // Remove successful download from queue
             if (download.status == AnimeDownload.State.DOWNLOADED) {
+                if (download.automatic) synchronized(automaticDownloaded) { automaticDownloaded += download }
                 removeFromQueue(download)
                 OpeningEndingDetectionJob.onEpisodeDownloaded(context, download.anime.id)
             }
@@ -375,6 +423,7 @@ class AnimeDownloader(
             fail(download, e.failureReason(), emptyList())
             notifier.onError(e.message, download.episode.name, download.anime.title, download.anime.id)
         }
+        if (download.automatic) notifyAutomaticDownloadsIfDone()
     }
 
     /**
@@ -392,6 +441,7 @@ class AnimeDownloader(
      * @param episodes the list of episodes to download.
      * @param autoStart whether to start the downloader after enqueing the episodes.
      * @param automatic whether the library update queued them, see [AnimeDownload.automatic].
+     * @param priority where to insert them in the queue, or null to add them at the end.
      */
     fun queueEpisodes(
         anime: Anime,
@@ -400,6 +450,7 @@ class AnimeDownloader(
         changeDownloader: Boolean = false,
         video: Video? = null,
         automatic: Boolean = false,
+        priority: AnimeDownloadPriority? = null,
     ) {
         if (episodes.isEmpty()) return
 
@@ -420,7 +471,7 @@ class AnimeDownloader(
             .toList()
 
         if (episodesToQueue.isNotEmpty()) {
-            addAllToQueue(episodesToQueue)
+            if (priority != null) insertIntoQueue(episodesToQueue, priority) else addAllToQueue(episodesToQueue)
 
             // Start downloader if needed
             if (autoStart && wasEmpty && !isRunning) {
@@ -529,8 +580,13 @@ class AnimeDownloader(
                         false
                     }
                 }
+                val failed = videoLabel(failedVideo.first, failedVideo.second)
+                issueLog.add(
+                    download,
+                    AnimeDownload.Failure(videoFailureReason(error), listOf(failed)),
+                    if (switched) AnimeDownloadIssue.Outcome.NEXT_VIDEO else AnimeDownloadIssue.Outcome.RETRIED,
+                )
                 logcat(LogPriority.WARN) {
-                    val failed = videoLabel(failedVideo.first, failedVideo.second)
                     val next = videoLabel(hosterName, download.video!!.videoTitle)
                     "${download.episode.name}: $failed failed (${error?.message}), " +
                         if (switched) "trying $next" else "retrying it"
@@ -542,11 +598,7 @@ class AnimeDownloader(
 
             if (!isDownloadSuccessful(download, tmpDir)) {
                 EpisodeLoader.invalidateCache(context, download.episode, download.source)
-                fail(
-                    download,
-                    error?.failureReason() ?: context.stringResource(TLMR.strings.download_no_video_file),
-                    failedLabels(),
-                )
+                fail(download, videoFailureReason(error), failedLabels())
                 return
             }
 
@@ -614,9 +666,16 @@ class AnimeDownloader(
         }
     }
 
+    /** Why a video failed with [error], or without one when it left no video file. */
+    private fun videoFailureReason(error: Throwable?): String {
+        return error?.failureReason() ?: context.stringResource(TLMR.strings.download_no_video_file)
+    }
+
     private fun fail(download: AnimeDownload, reason: String, failedVideos: List<String>) {
-        download.failure = AnimeDownload.Failure(reason, failedVideos)
+        val failure = AnimeDownload.Failure(reason, failedVideos)
+        download.failure = failure
         download.status = AnimeDownload.State.ERROR
+        issueLog.add(download, failure, AnimeDownloadIssue.Outcome.FAILED)
     }
 
     /**
@@ -1242,6 +1301,23 @@ class AnimeDownloader(
         }
     }
 
+    private fun insertIntoQueue(downloads: List<AnimeDownload>, priority: AnimeDownloadPriority) {
+        _queueState.update { queue ->
+            downloads.forEach { download ->
+                download.status = AnimeDownload.State.QUEUE
+            }
+            val newQueue = priority.insert(
+                queue = queue,
+                added = downloads,
+                item = { AnimeDownloadPriority.Item(it.anime.id, it.episode.id) },
+                isDownloading = { it.status == AnimeDownload.State.DOWNLOADING },
+            )
+            // Rewritten so that a restored queue keeps the new order
+            store.replaceAll(newQueue)
+            newQueue
+        }
+    }
+
     private fun removeFromQueue(download: AnimeDownload) {
         _queueState.update {
             store.remove(download)
@@ -1275,10 +1351,24 @@ class AnimeDownloader(
     fun removeFromQueue(episodes: List<Episode>) {
         val episodeIds = episodes.map { it.id }
         removeFromQueueIf { it.episode.id in episodeIds }
+        notifyAutomaticDownloadsIfDone()
     }
 
     fun removeFromQueue(anime: Anime) {
         removeFromQueueIf { it.anime.id == anime.id }
+        notifyAutomaticDownloadsIfDone()
+    }
+
+    /**
+     * Shows which new episodes downloaded once none of those the library update queued is left to
+     * download (the others failed, or were removed from the queue).
+     */
+    private fun notifyAutomaticDownloadsIfDone() {
+        val downloaded = synchronized(automaticDownloaded) {
+            if (automaticDownloaded.isEmpty() || pendingDownloads().any { it.automatic }) return
+            automaticDownloaded.toList().also { automaticDownloaded.clear() }
+        }
+        notifier.onAutomaticDownloadsFinished(downloaded)
     }
 
     private fun internalClearQueue() {
@@ -1320,6 +1410,9 @@ class AnimeDownloader(
         const val WARNING_NOTIF_TIMEOUT_MS = 30_000L
         const val EPISODES_PER_SOURCE_QUEUE_WARNING_THRESHOLD = 10
         private const val DOWNLOADS_QUEUED_WARNING_THRESHOLD = 20
+
+        /** How long a usable network must stay before held downloads are resumed. */
+        private val NETWORK_RESUME_DELAY = 5.seconds
     }
 }
 

@@ -318,6 +318,18 @@
     <string name="cast_subtitle_border_raised">Raised</string>
     <string name="cast_subtitle_border_depressed">Depressed</string>
     <string name="cast_connection_error">Connection Error</string>
+    <string name="pref_cast_backend">Casting backend</string>
+    <string name="pref_cast_backend_summary">Direct casting talks to Chromecasts without Google Play services, for devices where Google Cast does not work</string>
+    <string name="cast_backend_auto">Automatic</string>
+    <string name="cast_backend_google">Google Cast (Play services)</string>
+    <string name="cast_backend_direct">Direct (no Play services)</string>
+    <string name="cast_searching_devices">Searching for cast devices…</string>
+    <string name="cast_no_devices_found">No cast devices found. The phone and the TV must be on the same Wi-Fi.</string>
+    <string name="cast_add_device_by_ip">Add device by IP</string>
+    <string name="cast_device_ip_hint">IP address, e.g. 192.168.1.20</string>
+    <string name="cast_device_not_found">No cast device answered at %1$s</string>
+    <string name="cast_google_failed_try_direct">Google Cast could not connect. Try Settings > Player > Casting backend > Direct.</string>
+    <string name="cast_receiver_error">The TV could not play this video: %1$s</string>
     <string name="login_failed">Failed to login</string>
     <string name="action_move_up">Move Up</string>
     <string name="action_move_down">Move Down</string>
@@ -496,6 +508,8 @@
     <string name="pref_prefetch_video_segments_summary">While watching HLS videos, downloads the next 40 seconds or so in parallel to avoid pauses on slow servers. Uses more data if you stop watching early</string>
     <string name="pref_fast_video_start">Fast video start</string>
     <string name="pref_fast_video_start_summary">Analyzes less of the video before playing it so it starts sooner. If a video plays without audio, without picture or with the wrong size, turn this option off. Applies the next time the player opens</string>
+    <string name="pref_retry_failed_video_parts">Retry parts of the video that fail</string>
+    <string name="pref_retry_failed_video_parts_summary">When the connection or the server fails, waits and downloads that part again instead of skipping it, so playback doesn\'t jump ahead or show a broken picture. Applies the next time the player opens</string>
     <string name="opening_external_player">Opening in external player…</string>
     <!-- Opening and ending skip -->
     <string name="pref_opening_skip_mode">Openings and recaps</string>
@@ -546,6 +560,8 @@
 
     <string name="pref_keep_orientation_near_square">Don\'t rotate on near-square screens</string>
     <string name="pref_keep_orientation_near_square_summary">On an unfolded foldable or other almost square screen, keep the screen as you hold it instead of forcing the orientation above</string>
+    <string name="pref_auto_portrait_vertical_videos">Auto-portrait for vertical videos</string>
+    <string name="pref_auto_portrait_vertical_videos_summary">Rotate to portrait when the video is taller than it is wide, like short dramas</string>
 
     <!-- Download failures -->
     <string name="download_failed_videos">Failed: %s</string>
@@ -554,6 +570,12 @@
     <string name="download_video_unresolved">Couldn\'t get the video link</string>
     <string name="action_retry_with_other_video">Retry with another video</string>
     <string name="download_no_other_videos">No other videos are left for this episode</string>
+    <string name="label_recent_download_issues">Recent download issues</string>
+    <string name="download_issues_empty">No download issues</string>
+    <string name="action_clear_download_issues">Clear</string>
+    <string name="download_issue_next_video">Moved on to the next video</string>
+    <string name="download_issue_retried">Retried the last video left</string>
+    <string name="download_issue_failed">Download failed</string>
     <!-- Opening/ending detection -->
     <string name="pref_detect_op_ed">Detect openings/endings in downloads (experimental)</string>
     <string name="pref_detect_op_ed_summary">Finds the opening and ending of downloaded episodes from the audio they share with the other downloaded episodes of the show, so they can be skipped. Needs at least 2 downloaded episodes, and is only used when the source and AniSkip have no opening or ending for the episode.</string>
@@ -563,4 +585,15 @@
     <string name="op_ed_detection_result">Found openings in %1$d and endings in %2$d of %3$d downloaded episodes</string>
     <string name="op_ed_detection_result_some_unreadable">Found openings in %1$d and endings in %2$d of %3$d downloaded episodes; couldn\'t read %4$d of them</string>
     <string name="op_ed_detection_unreadable">Couldn\'t read %1$d of %2$d downloaded episodes, needs at least 2 readable ones</string>
+    <!-- Auto-download new episodes -->
+    <string name="action_auto_download_new_episodes">Auto-download new episodes</string>
+    <string name="auto_download_dialog_message">Whether the library update downloads this show\'s new episodes. Default follows Settings > Downloads > Download new episodes and its categories.</string>
+    <string name="auto_download_dialog_message_season">Whether the library update downloads this season\'s new episodes. Default follows the show, then Settings > Downloads > Download new episodes and its categories.</string>
+    <string name="auto_download_default">Default</string>
+    <string name="auto_download_always">Always</string>
+    <string name="auto_download_never">Never</string>
+    <!-- Player horizontal swipe -->
+    <string name="pref_horizontal_swipe_gesture">Horizontal swipe</string>
+    <string name="horizontal_swipe_speed">Speed</string>
+    <string name="horizontal_swipe_off">Off</string>
 </resources>
