@@ -52,6 +52,8 @@ class PlayerPreferences(
     fun showEmptyHosters() = preferenceStore.getBoolean("pref_show_empty_hosters", false)
     fun hosterPriority() = preferenceStore.getString("pref_hoster_priority", "")
     fun disabledHosters() = preferenceStore.getString("pref_disabled_hosters", "")
+    fun videoOptionPriority() = preferenceStore.getString("pref_video_option_priority", "")
+    fun disabledVideoOptions() = preferenceStore.getString("pref_disabled_video_options", "")
     fun hosterCacheMinutes() = preferenceStore.getInt("pref_hoster_cache_minutes", 120)
     fun hosterListCacheMinutes() = preferenceStore.getInt("pref_hoster_list_cache_minutes", 1440)
     fun videoCacheMaxMegabytes() = preferenceStore.getInt("pref_video_cache_max_megabytes", 512)
@@ -60,6 +62,8 @@ class PlayerPreferences(
     // 0 picks a size from the Android version.
     fun playerBufferMegabytes() = preferenceStore.getInt("pref_player_buffer_megabytes", 0)
     fun rememberLastVideo() = preferenceStore.getBoolean("pref_remember_last_video", true)
+    fun rememberTrackChoices() = preferenceStore.getBoolean("pref_remember_track_choices", true)
+    fun playFinishedDownload() = preferenceStore.getBoolean("pref_play_finished_download", true)
     fun preloadNextEpisode() = preferenceStore.getBoolean("pref_preload_next_episode", true)
     fun clearVideoCacheWhenDone() = preferenceStore.getBoolean("pref_clear_video_cache_when_done", true)
     fun fastVideoStart() = preferenceStore.getBoolean("pref_fast_video_start", true)

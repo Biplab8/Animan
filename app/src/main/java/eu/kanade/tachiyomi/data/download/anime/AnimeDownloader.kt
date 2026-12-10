@@ -335,13 +335,17 @@ class AnimeDownloader(
                 holds,
                 // "Maximum downloads": how many sources download at once
                 preferences.numberOfDownloads.changes(),
+                preferences.parallelDownloadsAnySource.changes(),
                 // A retry changes statuses only, so it restarts the selection of active downloads too
                 retries,
-            ) { queue, holds, slots, _ -> Triple(queue, holds, slots) }.transformLatest { (queue, holds, slots) ->
+            ) { queue, holds, slots, sameSource, _ ->
+                DownloadSelection(queue, holds, slots, sameSource)
+            }.transformLatest { (queue, holds, slots, sameSource) ->
                 while (true) {
                     val activeDownloads = selectConcurrentDownloads(
                         queue = queue,
                         slots = slots,
+                        anySource = sameSource,
                         // Ignore completed downloads and leave held ones queued
                         isRunnable = {
                             it.status.value <= AnimeDownload.State.DOWNLOADING.value && holds.of(it.automatic) == null
@@ -1101,6 +1105,7 @@ class AnimeDownloader(
 
         val videoSource = variantProgramId?.let { "0:p:$it" } ?: "0"
         val command = listOf(
+            TIMESTAMP_JUMP_OPTIONS,
             videoInput, subtitleInputs, audioInputs,
             "-map $videoSource:v", audioMaps, "-map $videoSource:a?", subtitleMaps, "-map 0:s? -map 0:t?",
             "-f matroska -c:a copy -c:v copy -c:s copy",
@@ -1420,18 +1425,29 @@ class AnimeDownloader(
  * The downloads that run concurrently: the first runnable download of each source, in queue order,
  * for at most [slots] sources (at least one). One download per source keeps the load on each host
  * low; [slots], the "Maximum downloads" preference, bounds the total.
+ *
+ * @param anySource fills the slots with the first runnable downloads in the queue, whatever
+ * their source or anime.
  */
 internal fun <T> selectConcurrentDownloads(
     queue: List<T>,
     slots: Int,
     isRunnable: (T) -> Boolean,
     source: (T) -> Any,
+    anySource: Boolean,
 ): List<T> =
     queue.asSequence()
         .filter(isRunnable)
-        .distinctBy(source)
+        .let { runnable -> if (anySource) runnable else runnable.distinctBy(source) }
         .take(slots.coerceAtLeast(1))
         .toList()
+
+private data class DownloadSelection<Q, H>(
+    val queue: Q,
+    val holds: H,
+    val slots: Int,
+    val anySource: Boolean,
+)
 
 /**
  * Whether [availableSpace] bytes free are too few to start a download. An unknown free space (-1)
@@ -1509,3 +1525,8 @@ internal fun finalizeEpisodeDir(animeDir: UniFile, tmpDir: UniFile, dirname: Str
 
 // An FFmpeg attempt that makes no progress for this long fails and is retried.
 private val STALL_TIMEOUT = 3.minutes
+
+// FFmpeg treats a timestamp jump over 10 s on an HLS input as a discontinuity and shifts the stream.
+// fMP4 segments carry a whole segment of video before its audio, so segments longer than that
+// (zilla-networks has 19 s ones) looked like jumps and left the audio seconds out of sync.
+private const val TIMESTAMP_JUMP_OPTIONS = "-dts_delta_threshold 60"
