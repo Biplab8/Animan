@@ -6,6 +6,8 @@ import dev.zacsweers.metro.SingleIn
 import eu.kanade.tachiyomi.ui.player.PlayerOrientation
 import eu.kanade.tachiyomi.ui.player.VideoAspect
 import eu.kanade.tachiyomi.ui.player.cast.CastBackend
+import eu.kanade.tachiyomi.ui.player.cast.CastControls
+import eu.kanade.tachiyomi.ui.player.cast.CastSendMode
 import eu.kanade.tachiyomi.ui.player.utils.ChapterSkipMode
 import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.core.common.preference.getEnum
@@ -64,6 +66,8 @@ class PlayerPreferences(
     fun rememberLastVideo() = preferenceStore.getBoolean("pref_remember_last_video", true)
     fun rememberTrackChoices() = preferenceStore.getBoolean("pref_remember_track_choices", true)
     fun playFinishedDownload() = preferenceStore.getBoolean("pref_play_finished_download", true)
+
+    fun treatEarlyEndAsError() = preferenceStore.getBoolean("pref_treat_early_end_as_error", true)
     fun preloadNextEpisode() = preferenceStore.getBoolean("pref_preload_next_episode", true)
     fun clearVideoCacheWhenDone() = preferenceStore.getBoolean("pref_clear_video_cache_when_done", true)
     fun fastVideoStart() = preferenceStore.getBoolean("pref_fast_video_start", true)
@@ -109,13 +113,34 @@ class PlayerPreferences(
 
     fun enableCast() = preferenceStore.getBoolean("pref_enable_cast", false)
 
-    fun showCastBubble() = preferenceStore.getBoolean("pref_show_cast_bubble", true)
+    fun castControls() = preferenceStore.getEnum("pref_cast_controls", CastControls.MINI_PLAYER)
+
+    /** Episodes tapped while a cast device is connected play there instead of in the player. */
+    fun castTappedEpisodes() = preferenceStore.getBoolean("pref_cast_tapped_episodes", true)
+
+    fun castSendMode() = preferenceStore.getEnum("pref_cast_send_mode", CastSendMode.ASK)
+
+    /** Episodes sent to a cast device skip AV1 videos when another server has one it can play. */
+    fun castSkipAv1Videos() = preferenceStore.getBoolean("pref_cast_skip_av1_videos", true)
 
     fun castBubbleAtStart() = preferenceStore.getBoolean("pref_cast_bubble_at_start", false)
 
     /** Height of the cast button between the top (-1) and the bottom (1) of the space it can use. */
     fun castBubbleVerticalBias() = preferenceStore.getFloat("pref_cast_bubble_vertical_bias", 0f)
     fun castBackend() = preferenceStore.getEnum("pref_cast_backend", CastBackend.AUTO)
+
+    fun castPlaybackSpeed() = preferenceStore.getFloat("pref_cast_playback_speed", 1f)
+
+    /** Google Cast picks devices in Animetail's sheet instead of the Cast SDK's dialog. */
+    fun googleCastCustomPicker() = preferenceStore.getBoolean("pref_google_cast_custom_picker", true)
+
+    /** Keeps the cast speed for the next connection instead of starting each one at 1x. */
+    fun castRememberSpeed() = preferenceStore.getBoolean("pref_cast_remember_speed", false)
+
+    /** Direct casting plays the next queued episode when one ends. */
+    fun castQueueAutoplay() = preferenceStore.getBoolean("pref_cast_queue_autoplay", true)
+
+    fun castRetryOtherServer() = preferenceStore.getBoolean("pref_cast_retry_other_server", true)
 
     fun alwaysUseExternalPlayer() = preferenceStore.getBoolean(
         "pref_always_use_external_player",

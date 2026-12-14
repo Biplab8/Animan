@@ -111,7 +111,6 @@ fun PlayerControls(
     val layout by windowLayout.collectAsState()
     var showCastSheet by remember { mutableStateOf(false) }
     val castState by castManager.castState.collectAsState()
-    val isSendingToCast by castManager.isLoading.collectAsState()
 
     val context = androidx.compose.ui.platform.LocalContext.current
     val appGraph = remember(context) { context.appGraph }
@@ -124,6 +123,7 @@ fun PlayerControls(
     val controlsShown by viewModel.controlsShown.collectAsState()
     val areControlsLocked by viewModel.areControlsLocked.collectAsState()
     val seekBarShown by viewModel.seekBarShown.collectAsState()
+    val isSendingToCast by castManager.isLoading.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val isLoadingEpisode by viewModel.isLoadingEpisode.collectAsState()
     val duration by viewModel.duration.collectAsState()
@@ -458,9 +458,9 @@ fun PlayerControls(
                             viewModel.updateIsSeeking(true)
                         },
                         onValueChangeFinished = {
+                            viewModel.seekTo(it.toInt(), preciseSeeking)
                             viewModel.updatePlayBackPos(it)
                             viewModel.updateIsSeeking(false)
-                            viewModel.seekTo(it.toInt(), preciseSeeking)
                         },
                         timersInverted = Pair(false, invertDuration),
                         durationTimerOnCLick = { playerPreferences.invertDuration().set(!invertDuration) },
@@ -535,7 +535,8 @@ fun PlayerControls(
                         castState = castState,
                         onCastClick = { showCastSheet = true },
                         isCastEnabled = { playerPreferences.enableCast().get() },
-                        useGoogleCastButton = castManager.backend == CastBackend.GOOGLE_CAST,
+                        useGoogleCastButton = castManager.backend == CastBackend.GOOGLE_CAST &&
+                            !playerPreferences.googleCastCustomPicker().get(),
                         onSendToCastClick = { castManager.loadRemoteMedia() },
                         isSendingToCast = isSendingToCast,
                     )

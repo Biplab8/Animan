@@ -95,9 +95,11 @@ import eu.kanade.tachiyomi.ui.player.controls.components.sheets.getChangedAt
 import eu.kanade.tachiyomi.ui.player.loader.EpisodeLoader
 import eu.kanade.tachiyomi.ui.player.loader.HosterLoader
 import eu.kanade.tachiyomi.ui.player.loader.HosterPriority
+import eu.kanade.tachiyomi.ui.player.loader.HosterStateWriter
 import eu.kanade.tachiyomi.ui.player.loader.LastPlayedVideo
 import eu.kanade.tachiyomi.ui.player.loader.LastPlayedVideoStore
 import eu.kanade.tachiyomi.ui.player.loader.NextEpisodePreloader
+import eu.kanade.tachiyomi.ui.player.loader.PendingHosters
 import eu.kanade.tachiyomi.ui.player.loader.RememberedTracks
 import eu.kanade.tachiyomi.ui.player.loader.RememberedTracksStore
 import eu.kanade.tachiyomi.ui.player.network.NetworkStreamRequest
@@ -109,9 +111,11 @@ import eu.kanade.tachiyomi.ui.player.utils.AudioLanguageTarget
 import eu.kanade.tachiyomi.ui.player.utils.ChapterSkipMode
 import eu.kanade.tachiyomi.ui.player.utils.ChapterSkipPlanner
 import eu.kanade.tachiyomi.ui.player.utils.ChapterUtils.Companion.getStringRes
+import eu.kanade.tachiyomi.ui.player.utils.EpisodeCompletionTracker
 import eu.kanade.tachiyomi.ui.player.utils.EpisodeProgressSaver
 import eu.kanade.tachiyomi.ui.player.utils.LanguageTags
 import eu.kanade.tachiyomi.ui.player.utils.PartialSubtitles
+import eu.kanade.tachiyomi.ui.player.utils.PlaybackEarlyEndDetector
 import eu.kanade.tachiyomi.ui.player.utils.PlaybackStallDetector
 import eu.kanade.tachiyomi.ui.player.utils.RememberedTrack
 import eu.kanade.tachiyomi.ui.player.utils.SubtitlesForAudio
@@ -348,6 +352,7 @@ class PlayerViewModel(
     val isLoadingHosters = _isLoadingHosters.asStateFlow()
     private val _hosterState = MutableStateFlow<List<HosterState>>(emptyList())
     val hosterState = _hosterState.asStateFlow()
+    private val hosterStateWriter = HosterStateWriter(hosterList, _hosterState)
     private val _hosterExpandedList = MutableStateFlow<List<Boolean>>(emptyList())
     val hosterExpandedList = _hosterExpandedList.asStateFlow()
     private val _selectedHosterVideoIndex = MutableStateFlow(Pair(-1, -1))
@@ -781,10 +786,13 @@ class PlayerViewModel(
         _selectedSubtitles.update { Pair(sid, secondarySid) }
     }
 
-    fun updatePlayBackPos(pos: Float) {
+    /** Returns false when [pos] is a jump mpv made by itself, which isn't watched time. */
+    fun updatePlayBackPos(pos: Float): Boolean {
         stallDetector.onPosition(pos)
+        if (!earlyEndDetector.onPosition(pos)) return false
         onSecondReached(pos.toInt(), duration.value.toInt())
         _pos.update { pos }
+        return true
     }
 
     private var lastThumbnailFetch = 0L
@@ -953,11 +961,13 @@ class PlayerViewModel(
     }
 
     fun seekBy(offset: Int, precise: Boolean = false) {
+        earlyEndDetector.onSeekRequested()
         mpv.command("seek", offset.toString(), if (precise) "relative+exact" else "relative")
     }
 
     fun seekTo(position: Int, precise: Boolean = true) {
         if (position !in 0..(mpv.getPropertyInt("duration") ?: 0)) return
+        earlyEndDetector.onSeekRequested()
         mpv.command("seek", position.toString(), if (precise) "absolute" else "absolute+keyframes")
     }
 
@@ -1038,8 +1048,13 @@ class PlayerViewModel(
         return dm.widthPixels / dm.heightPixels.toDouble()
     }
 
+    // The rotate button only lasts for this player session, so the setting keeps the user's choice.
+    private val _orientationOverride = MutableStateFlow<PlayerOrientation?>(null)
+    val orientationOverride = _orientationOverride.asStateFlow()
+
     fun cycleScreenRotations() {
-        val next = when (playerPreferences.defaultPlayerOrientationType().get()) {
+        val current = _orientationOverride.value ?: playerPreferences.defaultPlayerOrientationType().get()
+        val next = when (current) {
             PlayerOrientation.Landscape,
             PlayerOrientation.ReverseLandscape,
             PlayerOrientation.SensorLandscape,
@@ -1047,7 +1062,7 @@ class PlayerViewModel(
 
             else -> PlayerOrientation.SensorLandscape
         }
-        playerPreferences.defaultPlayerOrientationType().set(next)
+        _orientationOverride.value = next
     }
 
     fun handleLuaInvocation(property: String, value: String) {
@@ -1228,6 +1243,7 @@ class PlayerViewModel(
      */
     fun resetState() {
         _pausedState.update { _ -> false }
+        pendingHosters.clear()
         _hosterState.update { _ -> emptyList() }
         _hosterList.update { _ -> emptyList() }
         _hosterExpandedList.update { _ -> emptyList() }
@@ -1356,14 +1372,6 @@ class PlayerViewModel(
 
         if (lastPosition > 0) {
             seekTo(lastPosition.toInt()) // Mueve el reproductor local a la última posición
-        }
-    }
-    fun stopHttpServer() {
-        val server = (currentSource.value as? AnimeHttpSource)?.server
-            ?: return
-
-        if (server.isRunning()) {
-            server.stop()
         }
     }
 
@@ -1689,6 +1697,7 @@ class PlayerViewModel(
     }
 
     private fun updateEpisode(episode: Episode) {
+        episodeCompletion.onEpisodeLoaded(episode.id)
         mediaTitle.update { _ -> episode.name }
         _isEpisodeOnline.update { _ -> isEpisodeOnline() == true }
         mpv.setPropertyDouble("user-data/current-anime/episode-number", episode.episode_number.toDouble())
@@ -1739,6 +1748,8 @@ class PlayerViewModel(
         videoIndex: Int,
         autoPlay: Boolean = true,
     ) {
+        // The previous list's indices must not be loaded into this one; the job fills them again.
+        pendingHosters.clear()
         _hosterList.update { _ -> hosterList }
         _hosterExpandedList.update { _ ->
             List(hosterList.size) { true }
@@ -1759,8 +1770,8 @@ class PlayerViewModel(
             )
             val requestedHosterIdx = requestedVideo?.first
                 ?.takeIf { _hosterState.value.getOrNull(it) is HosterState.Idle }
-            pendingHosterIndices.clear()
-            pendingHosterIndices.addAll(
+            pendingHosters.reset(
+                hosterList,
                 hosterList.indices.filter {
                     _hosterState.value[it] is HosterState.Idle &&
                         (!hosterList[it].lazy || it == requestedHosterIdx)
@@ -1768,18 +1779,18 @@ class PlayerViewModel(
             )
             // A channel hands out hosters in priority order; launching one coroutine per hoster
             // wouldn't, as they race for the permits. A hoster picked by the user goes first.
-            val pendingHosters = Channel<Int>(Channel.UNLIMITED)
-            pendingHosterIndices.sortedBy { if (it == requestedHosterIdx) -1 else it }
-                .forEach { pendingHosters.trySend(it) }
-            pendingHosters.close()
+            val hosterQueue = Channel<Int>(Channel.UNLIMITED)
+            pendingHosters.indicesFor(hosterList).sortedBy { if (it == requestedHosterIdx) -1 else it }
+                .forEach { hosterQueue.trySend(it) }
+            hosterQueue.close()
 
             try {
                 coroutineScope {
                     List(EXTRACTION_PERMITS) {
                         async {
-                            for (hosterIdx in pendingHosters) {
+                            for (hosterIdx in hosterQueue) {
                                 if (autoPlay && hasEnoughCandidates()) continue
-                                loadPendingHoster(source, hosterIdx)
+                                loadPendingHoster(source, hosterList, hosterIdx)
                                 // Before taking the next hoster, so it sees whether playback started.
                                 if (autoPlay) startPlaybackIfReady(source, requestedVideo)
                             }
@@ -1789,10 +1800,7 @@ class PlayerViewModel(
                     if (autoPlay) startPlaybackIfReady(source, requestedVideo)
                 }
             } catch (e: CancellationException) {
-                _hosterState.update { _ ->
-                    hosterList.map { HosterState.Idle(it.hosterName) }
-                }
-
+                hosterStateWriter.replace(hosterList, hosterList.map { HosterState.Idle(it.hosterName) })
                 throw e
             }
         }
@@ -1813,7 +1821,7 @@ class PlayerViewModel(
     private val videoSelectionMutex = Mutex()
 
     // Hosters not extracted yet, waiting for their turn or left for later; see [loadHosters].
-    private val pendingHosterIndices = ConcurrentHashMap.newKeySet<Int>()
+    private val pendingHosters = PendingHosters()
 
     // Loading hosters count too: they are likely to end up playable.
     private fun hasEnoughCandidates(): Boolean {
@@ -1833,17 +1841,21 @@ class PlayerViewModel(
      * @return false if there was no pending hoster left.
      */
     private suspend fun loadNextPendingHoster(source: AnimeSource): Boolean {
-        val hosterIdx = pendingHosterIndices.minOrNull() ?: return false
-        loadPendingHoster(source, hosterIdx)
+        val hosters = hosterList.value
+        val hosterIdx = pendingHosters.firstFor(hosters) ?: return false
+        loadPendingHoster(source, hosters, hosterIdx)
         return true
     }
 
-    private suspend fun loadPendingHoster(source: AnimeSource, hosterIdx: Int) {
-        // Removing claims the hoster, so it's never extracted twice.
-        if (!pendingHosterIndices.remove(hosterIdx)) return
-        val hoster = hosterList.value.getOrNull(hosterIdx) ?: return
-        _hosterState.updateAt(hosterIdx, HosterState.Loading(hoster.hosterName))
-        _hosterState.updateAt(hosterIdx, EpisodeLoader.loadHosterVideos(context, source, hoster))
+    // [hosters] is the list [source] belongs to, captured when the extraction was launched: the
+    // claim is refused if the episode changed since, instead of reading the new list.
+    private suspend fun loadPendingHoster(source: AnimeSource, hosters: List<Hoster>, hosterIdx: Int) {
+        // Claiming makes this the only extraction of the hoster.
+        if (!pendingHosters.claim(hosters, hosterIdx)) return
+        val hoster = hosters.getOrNull(hosterIdx) ?: return
+        if (!hosterStateWriter.updateAt(hosters, hosterIdx, HosterState.Loading(hoster.hosterName))) return
+        val hosterState = EpisodeLoader.loadHosterVideos(context, source, hoster)
+        if (!hosterStateWriter.updateAt(hosters, hosterIdx, hosterState)) return
         restoreSelection(hosterIdx)
     }
 
@@ -1870,8 +1882,9 @@ class PlayerViewModel(
 
     private fun loadAllPendingHosters() {
         val source = currentSource.value ?: return
-        pendingHosterIndices.toList().forEach { hosterIdx ->
-            viewModelScope.launchIO { loadPendingHoster(source, hosterIdx) }
+        val hosters = hosterList.value
+        pendingHosters.indicesFor(hosters).forEach { hosterIdx ->
+            viewModelScope.launchIO { loadPendingHoster(source, hosters, hosterIdx) }
         }
     }
 
@@ -2077,12 +2090,14 @@ class PlayerViewModel(
         stallWatchdogJob?.cancel()
         // Before mpv gets the file, so its first playback restart is never missed
         stallDetector.start()
+        earlyEndDetector.start()
         ++playbackId
     }
 
     // Guarded by stallDetector: videos are handed to mpv from the main and IO threads.
     private var stallWatchdogJob: Job? = null
     private val stallDetector = PlaybackStallDetector(STALL_TIMEOUT_SECONDS)
+    private val earlyEndDetector = PlaybackEarlyEndDetector()
 
     /**
      * Watches the video handed to mpv as [playbackId]. A dead stream doesn't always end with an
@@ -2138,6 +2153,28 @@ class PlayerViewModel(
     fun onPlaybackRestart(playbackId: Int, position: Float) {
         if (playbackId != this.playbackId) return
         stallDetector.onPlaybackRestart(position)
+        earlyEndDetector.onPlaybackRestart(position)
+    }
+
+    /** The video just handed to mpv starts playing from [seconds]. */
+    fun onVideoStartSet(seconds: Float) {
+        earlyEndDetector.onStartPosition(seconds)
+    }
+
+    /**
+     * mpv reached the end of the video handed to it as [playbackId]. An end that came long before
+     * the video's duration is a broken stream: it's handled as a playback error instead of
+     * finishing the episode.
+     *
+     * @return whether the end was handled as an error.
+     */
+    fun onEndOfFile(playbackId: Int): Boolean {
+        if (playbackId != this.playbackId || !playerPreferences.treatEarlyEndAsError().get()) return false
+        if (!earlyEndDetector.endedEarly(duration.value)) return false
+        // mpv pauses at the end of a file (keep-open), and the next video it loads would stay paused.
+        if (playerPreferences.switchOnFailure().get()) unpause()
+        onPlaybackError(playbackId, context.stringResource(TLMR.strings.player_video_ended_early))
+        return true
     }
 
     /**
@@ -2416,18 +2453,22 @@ class PlayerViewModel(
         val state = hosterState.value[index]
         when {
             state.canReload -> {
-                pendingHosterIndices.remove(index)
-                val hoster = hosterList.value[index]
-                _hosterState.updateAt(index, HosterState.Loading(hoster.hosterName))
+                // Captured together: the episode can change before the extraction starts.
+                val source = currentSource.value ?: return
+                val hosters = hosterList.value
+                val hoster = hosters.getOrNull(index) ?: return
+                pendingHosters.remove(index)
+                if (!hosterStateWriter.updateAt(hosters, index, HosterState.Loading(hoster.hosterName))) return
 
                 viewModelScope.launchIO {
+                    if (!hosterStateWriter.isCurrent(hosters)) return@launchIO
                     val hosterState = EpisodeLoader.loadHosterVideos(
                         context = context,
-                        source = currentSource.value!!,
+                        source = source,
                         hoster = hoster,
                         force = true,
                     )
-                    _hosterState.updateAt(index, hosterState)
+                    hosterStateWriter.updateAt(hosters, index, hosterState)
                 }
             }
 
@@ -2539,7 +2580,7 @@ class PlayerViewModel(
 
         val progress = playerPreferences.progressPreference().get()
         val shouldTrack = !incognitoMode || hasTrackers
-        if (seconds >= totalSeconds * progress && shouldTrack) {
+        if (seconds >= totalSeconds * progress && shouldTrack && episodeCompletion.complete(currentEp.id)) {
             // Mark it seen now: saveWatchingProgress() below persists the flag from its own
             // coroutine, which can run before updateEpisodeProgressOnComplete() sets it
             if (!isNetworkStreamSession) currentEp.seen = true
@@ -2675,6 +2716,7 @@ class PlayerViewModel(
         }
     }
 
+    private val episodeCompletion = EpisodeCompletionTracker()
     private val episodeProgressSaver = EpisodeProgressSaver { updateEpisode.await(it) }
 
     /**

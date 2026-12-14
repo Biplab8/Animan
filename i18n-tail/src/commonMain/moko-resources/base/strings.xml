@@ -217,10 +217,15 @@
     <string name="cast_not_connected">Cast not connected</string>
     <string name="cast_video_added_to_queue">Video added to queue</string>
     <string name="cast_error_loading">Error loading video from Cast</string>
-    <string name="server_local_notification_casting">The local server is running. Tap to stop it.</string>
+    <string name="server_local_notification_serving">Serving downloaded episodes to the cast device</string>
     <string name="server_local_notification_channel_description">Local server notification channel</string>
     <string name="pref_category_castserver">Cast Server</string>
     <string name="pref_cast_server_port">Cast Server Port</string>
+    <string name="pref_cast_server_status">Local server</string>
+    <string name="pref_cast_server_running">Running on port %1$s. Tap to stop it</string>
+    <string name="pref_cast_server_stopped">Stopped. It starts when a downloaded episode is cast, or tap to start it</string>
+    <string name="pref_cast_server_auto_stop">Stop the local server when unused</string>
+    <string name="pref_cast_server_auto_stop_summary">Saves battery: it stops after 5 minutes without streaming and with no cast device connected</string>
 
 
     <string name="eh_autoscroll">Autoscroll</string>
@@ -327,7 +332,7 @@
     <string name="cast_backend_google">Google Cast (Play services)</string>
     <string name="cast_backend_direct">Direct (no Play services)</string>
     <string name="cast_searching_devices">Searching for cast devices…</string>
-    <string name="cast_no_devices_found">No cast devices found. The phone and the TV must be on the same Wi-Fi.</string>
+    <string name="cast_no_devices_found">No cast devices found</string>
     <string name="cast_add_device_by_ip">Add device by IP</string>
     <string name="cast_device_ip_hint">IP address, e.g. 192.168.1.20</string>
     <string name="cast_device_not_found">No cast device answered at %1$s</string>
@@ -532,6 +537,8 @@
     <string name="player_ending_play_next_toast">%1$s - playing next episode in %2$d seconds</string>
     <!-- Webtoon detection -->
     <string name="pref_detect_webtoons">Detect webtoons automatically</string>
+    <string name="pref_show_auto_scroll_bar">Show auto-scroll bar</string>
+    <string name="pref_show_auto_scroll_bar_summary">Auto-scroll and retry all, below the chapter title in the reader menu</string>
     <string name="pref_detect_webtoons_summary">Open series tagged as webtoon, manhwa or manhua, or with very tall pages, in long strip without gaps. A reading mode set on a series always wins.</string>
 
     <!-- Video fallback -->
@@ -607,7 +614,166 @@
     <string name="horizontal_swipe_off">Off</string>
     <string name="player_video_option_priority">Audio and quality</string>
     <string name="pref_parallel_downloads_any_source">Download in parallel from any source</string>
+    <string name="pref_download_retry_fresh_link">Retry failed downloads with a fresh link</string>
+    <string name="pref_download_retry_fresh_link_summary">When a server\'s link fails, for example because it expired, it gets a new one from the same server once before trying another server</string>
+    <string name="pref_download_read_ahead">Download ahead over several connections</string>
+    <string name="pref_download_read_ahead_summary">Fetches the next parts of an episode at the same time, which speeds up servers that are slow per connection, such as MP4Upload. Turn it off if a server refuses several connections</string>
     <string name="pref_parallel_downloads_any_source_summary">Fills the maximum downloads with any queued episodes, whatever their source or anime. Some servers allow only one download at a time and make the rest wait</string>
     <string name="pref_play_finished_download">Play downloads once finished</string>
     <string name="pref_play_finished_download_summary">A video downloaded from the quality sheet keeps playing from the downloaded file, at the same position</string>
+    <string name="cast_episode_no_video">No video found to cast this episode</string>
+    <string name="cast_loading_video">Loading the video to cast…</string>
+    <string name="cast_sending_episodes">Loading the links of %1$d episodes and adding them to the queue…</string>
+    <string name="cast_episodes_sent">%1$d of %2$d episodes sent to the device</string>
+    <string name="cast_send_title">Send to the cast device</string>
+    <string name="cast_send_remember">Remember my choice</string>
+    <string name="cast_send_play_now">Play now</string>
+    <string name="cast_send_add_to_queue">Add to queue</string>
+    <string name="cast_send_play_now_summary">Replaces what the device is playing</string>
+    <string name="cast_send_add_to_queue_summary">Plays after what is on the device now</string>
+    <string name="cast_send_remember_summary">Change it in Settings > Player > Cast Settings</string>
+    <string name="pref_cast_skip_av1_videos">Avoid AV1 videos</string>
+    <string name="pref_cast_skip_av1_videos_summary">Most cast devices can't play AV1, so episodes are sent from another server when one has a different format</string>
+    <string name="cast_av1_warning">This video is AV1, which most cast devices can't play. If it doesn't start, pick another server</string>
+    <string name="cast_send_mode_ask">Ask every time</string>
+    <string name="pref_cast_send_mode">Sending an episode</string>
+    <string name="pref_cast_tapped_episodes">Cast tapped episodes</string>
+    <string name="pref_cast_tapped_episodes_summary">While a device is connected, tapping an episode sends it there instead of opening the player</string>
+    <string name="pref_cast_controls">Cast controls</string>
+    <string name="cast_controls_bubble">Floating button</string>
+    <string name="cast_controls_mini_player">Mini player</string>
+    <string name="pref_treat_early_end_as_error">Treat an early end as an error</string>
+    <string name="pref_treat_early_end_as_error_summary">A video that stops long before its end, or jumps to it by itself, isn\'t marked as watched and doesn\'t start the next episode</string>
+    <string name="player_video_ended_early">The video ended before its end</string>
+
+
+    <string name="pref_cast_retry_other_server">Retry episodes that fail</string>
+    <string name="pref_cast_retry_other_server_summary">When the TV can\'t play an online episode, it gets a fresh link from the same server, then up to 2 other servers, before moving on</string>
+    <string name="pref_cast_queue_autoplay">Play the cast queue automatically</string>
+
+
+    <string name="pref_cast_remember_speed">Remember the cast speed</string>
+    <string name="pref_cast_remember_speed_summary">When off, every new connection starts at 1x</string>
+    <string name="pref_cast_queue_autoplay_summary">With direct casting, the next queued episode starts when one ends</string>
+
+
+    <string name="cast_command_failed">The TV didn\'t respond, try again</string>
+
+
+    <string name="cast_status_connecting">Connecting…</string>
+
+
+    <string name="cast_status_nothing_loaded">Nothing is playing</string>
+
+
+    <string name="cast_status_loading">Loading the video…</string>
+
+
+    <string name="cast_status_buffering">Buffering…</string>
+
+
+    <string name="cast_status_playing">Playing</string>
+
+
+    <string name="cast_status_paused">Paused</string>
+
+
+    <string name="cast_status_finished">Finished</string>
+
+
+    <string name="cast_status_failed">The TV couldn\'t play this video</string>
+
+
+    <string name="cast_playing_on">On %1$s</string>
+
+
+    <string name="cast_up_next">Up next</string>
+
+
+    <string name="cast_next_starts_in">Next episode in %1$d s</string>
+
+
+    <string name="cast_queue_empty">Episodes you add to the queue play here one after another</string>
+
+
+    <string name="cast_move_up">Move up</string>
+
+
+    <string name="cast_speed">Speed</string>
+
+
+    <string name="cast_rewind_10s">Rewind 10s</string>
+
+
+    <string name="google_cast_sheet_title">Cast with Google Cast</string>
+    <string name="google_cast_sheet_subtitle">Pick a TV or Chromecast on your Wi-Fi</string>
+    <string name="cast_available_devices">Available devices</string>
+    <string name="cast_nothing_playing">Nothing is playing yet</string>
+    <string name="pref_google_cast_custom_picker">Animetail device picker for Google Cast</string>
+    <string name="pref_google_cast_custom_picker_summary">When off, Google’s own cast dialog is used</string>
+    <string name="cast_tv_volume">TV volume</string>
+    <string name="cast_mute">Mute</string>
+    <string name="cast_unmute">Unmute</string>
+    <string name="cast_muted">Muted</string>
+    <string name="cast_status_stopped">Stopped</string>
+    <string name="cast_queue_now_playing">Now playing</string>
+    <string name="cast_queue_played_label">Played</string>
+    <string name="cast_queue_next">Next</string>
+    <string name="cast_queue_waiting">In queue</string>
+    <string name="cast_move_down">Move down</string>
+    <string name="cast_play_again">Play again</string>
+    <string name="cast_queue_history">History</string>
+    <string name="cast_queue_removed_label">Removed from the queue</string>
+    <string name="cast_queue_add_again">Add to the queue again</string>
+    <string name="cast_queue_nothing_next">Nothing else in the queue</string>
+    <string name="cast_volume_hold_hint">Hold a button to change it faster</string>
+    <string name="cast_queue_play_now">Play now</string>
+    <string name="cast_queue_options">Episode options</string>
+    <string name="cast_muted_level">The volume stays at %1$d%%</string>
+    <string name="cast_queue_forget">Delete from history</string>
+    <string name="cast_queue_failed_label">Couldn't play</string>
+    <string name="cast_stop_video">Stop video</string>
+    <string name="cast_stop_casting">Stop casting</string>
+
+
+
+
+    <string name="cast_minimize">Minimize</string>
+
+
+    <string name="cast_sheet_title">Cast to a device</string>
+
+
+    <string name="cast_sheet_subtitle">The phone and the TV must be on the same Wi-Fi network</string>
+
+
+    <string name="cast_direct_mode">Direct casting, no Google Play services needed</string>
+
+
+    <string name="cast_device_tap_to_connect">Tap to connect</string>
+
+
+    <string name="cast_device_connected">Connected</string>
+
+
+    <string name="cast_open_controls">Open controls</string>
+
+
+    <string name="cast_disconnect">Disconnect</string>
+    <string name="cast_disconnect_title">Disconnect from %1$s?</string>
+    <string name="cast_disconnect_message">The TV stops playing and the episodes waiting in the playback queue are removed.</string>
+
+
+    <string name="cast_search_again">Search again</string>
+
+
+    <string name="cast_no_devices_tips">Make sure the TV is on and connected to the same Wi-Fi. Guest networks and VPNs often block casting.</string>
+
+
+    <string name="cast_now_casting">Casting now</string>
+
+
+    <string name="cast_send_current_video">Send this video</string>
+    <string name="cast_quality">Quality</string>
+    <string name="cast_forward_10s">Forward 10s</string>
 </resources>

@@ -5,6 +5,7 @@ import android.os.Build
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +33,8 @@ import eu.kanade.tachiyomi.ui.player.WEB_VIDEO_CASTER
 import eu.kanade.tachiyomi.ui.player.X_PLAYER
 import eu.kanade.tachiyomi.ui.player.cache.VideoCacheProxy
 import eu.kanade.tachiyomi.ui.player.cast.CastBackend
+import eu.kanade.tachiyomi.ui.player.cast.CastControls
+import eu.kanade.tachiyomi.ui.player.cast.CastSendMode
 import eu.kanade.tachiyomi.ui.player.loader.HosterCache
 import eu.kanade.tachiyomi.ui.player.loader.HosterPriority
 import eu.kanade.tachiyomi.ui.player.settings.HOSTER_CACHE_DURATIONS
@@ -229,6 +232,11 @@ data object PlayerSettingsPlayerScreen : SearchableSettings {
                     preference = switchOnFailure,
                     title = stringResource(AYMR.strings.pref_hosters_switch_on_error),
                     subtitle = stringResource(AYMR.strings.pref_hosters_switch_on_error_summary),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.treatEarlyEndAsError(),
+                    title = stringResource(TLMR.strings.pref_treat_early_end_as_error),
+                    subtitle = stringResource(TLMR.strings.pref_treat_early_end_as_error_summary),
                 ),
                 Preference.PreferenceItem.TextPreference(
                     title = stringResource(AYMR.strings.pref_hosters_priority),
@@ -545,10 +553,59 @@ data object PlayerSettingsPlayerScreen : SearchableSettings {
                     preference = enableCast,
                     title = stringResource(TLMR.strings.pref_enable_cast),
                 ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = playerPreferences.castControls(),
+                    entries = persistentMapOf(
+                        CastControls.MINI_PLAYER to stringResource(TLMR.strings.cast_controls_mini_player),
+                        CastControls.BUBBLE to stringResource(TLMR.strings.cast_controls_bubble),
+                    ),
+                    title = stringResource(TLMR.strings.pref_cast_controls),
+                    enabled = castEnabled,
+                ),
                 Preference.PreferenceItem.SwitchPreference(
-                    preference = playerPreferences.showCastBubble(),
-                    title = stringResource(TLMR.strings.pref_show_cast_bubble),
-                    subtitle = stringResource(TLMR.strings.pref_show_cast_bubble_summary),
+                    preference = playerPreferences.castTappedEpisodes(),
+                    title = stringResource(TLMR.strings.pref_cast_tapped_episodes),
+                    subtitle = stringResource(TLMR.strings.pref_cast_tapped_episodes_summary),
+                    enabled = castEnabled,
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = playerPreferences.castSendMode(),
+                    entries = persistentMapOf(
+                        CastSendMode.ASK to stringResource(TLMR.strings.cast_send_mode_ask),
+                        CastSendMode.PLAY_NOW to stringResource(TLMR.strings.cast_send_play_now),
+                        CastSendMode.ADD_TO_QUEUE to stringResource(TLMR.strings.cast_send_add_to_queue),
+                    ),
+                    title = stringResource(TLMR.strings.pref_cast_send_mode),
+                    enabled = castEnabled,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.castSkipAv1Videos(),
+                    title = stringResource(TLMR.strings.pref_cast_skip_av1_videos),
+                    subtitle = stringResource(TLMR.strings.pref_cast_skip_av1_videos_summary),
+                    enabled = castEnabled,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.castQueueAutoplay(),
+                    title = stringResource(TLMR.strings.pref_cast_queue_autoplay),
+                    subtitle = stringResource(TLMR.strings.pref_cast_queue_autoplay_summary),
+                    enabled = castEnabled,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.castRetryOtherServer(),
+                    title = stringResource(TLMR.strings.pref_cast_retry_other_server),
+                    subtitle = stringResource(TLMR.strings.pref_cast_retry_other_server_summary),
+                    enabled = castEnabled,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.googleCastCustomPicker(),
+                    title = stringResource(TLMR.strings.pref_google_cast_custom_picker),
+                    subtitle = stringResource(TLMR.strings.pref_google_cast_custom_picker_summary),
+                    enabled = castEnabled,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.castRememberSpeed(),
+                    title = stringResource(TLMR.strings.pref_cast_remember_speed),
+                    subtitle = stringResource(TLMR.strings.pref_cast_remember_speed_summary),
                     enabled = castEnabled,
                 ),
                 Preference.PreferenceItem.ListPreference(
@@ -607,9 +664,27 @@ data object PlayerSettingsPlayerScreen : SearchableSettings {
         context: Context,
         localHttpServerHolder: LocalHttpServerHolder,
     ): Preference.PreferenceGroup {
+        val running by LocalHttpServerService.running.collectAsState()
+        val port by localHttpServerHolder.port().collectAsState()
         return Preference.PreferenceGroup(
             title = stringResource(TLMR.strings.pref_category_castserver),
             preferenceItems = persistentListOf(
+                Preference.PreferenceItem.TextPreference(
+                    title = stringResource(TLMR.strings.pref_cast_server_status),
+                    subtitle = if (running) {
+                        stringResource(TLMR.strings.pref_cast_server_running, port)
+                    } else {
+                        stringResource(TLMR.strings.pref_cast_server_stopped)
+                    },
+                    onClick = {
+                        if (running) LocalHttpServerService.stop(context) else LocalHttpServerService.start(context)
+                    },
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = localHttpServerHolder.autoStop(),
+                    title = stringResource(TLMR.strings.pref_cast_server_auto_stop),
+                    subtitle = stringResource(TLMR.strings.pref_cast_server_auto_stop_summary),
+                ),
                 Preference.PreferenceItem.EditTextPreference(
                     preference = localHttpServerHolder.port(),
                     title = stringResource(TLMR.strings.pref_cast_server_port),

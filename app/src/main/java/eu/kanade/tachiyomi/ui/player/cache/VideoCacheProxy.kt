@@ -100,10 +100,16 @@ class VideoCacheProxy(
     }
 
     // The original file name is kept at the end so mpv can still tell HLS playlists by extension.
-    private fun proxyUrl(port: Int, url: HttpUrl, cacheKey: String? = null): String {
+    private fun proxyUrl(
+        port: Int,
+        url: HttpUrl,
+        cacheKey: String? = null,
+        nameFor: (String) -> String = { it },
+    ): String {
         val fileName = url.pathSegments.lastOrNull()
             ?.replace(UNSAFE_FILE_NAME_CHARS, "_")
             ?.takeIf { it.isNotBlank() }
+            ?.let(nameFor)
             ?: "video"
         val encodedKey = cacheKey?.encodeUtf8()?.base64Url() ?: NO_CACHE_KEY
         return "http://$host:$port/$token/${url.toString().encodeUtf8().base64Url()}/$encodedKey/$fileName"
@@ -258,10 +264,14 @@ class VideoCacheProxy(
             val baseUrl = playlist.url.toHttpUrl()
             if (cachingEnabled()) prefetcher.registerPlaylist(HlsPlaylist.mediaSegments(playlist.body, baseUrl))
             val headers = requiredHeadersOf(requestUrl)
-            val rewritten = HlsPlaylist.rewrite(playlist.body, baseUrl) { listedUrl ->
+            val rewritten = HlsPlaylist.rewrite(playlist.body, baseUrl) { listedUrl, isMedia ->
                 owner?.let { registerOwner(listedUrl, it) }
                 headers?.let { registerRequiredHeaders(listedUrl, it) }
-                proxyUrl(listeningPort, listedUrl)
+                if (isMedia) {
+                    proxyUrl(listeningPort, listedUrl) { HlsPlaylist.segmentFileName(it, playlist.body) }
+                } else {
+                    proxyUrl(listeningPort, listedUrl)
+                }
             }
             return newFixedLengthResponse(Response.Status.OK, playlist.contentType ?: HLS_MIME_TYPE, rewritten)
         }
@@ -554,7 +564,7 @@ class VideoCacheProxy(
         requestHeaders.forEach { (name, value) ->
             val lowercaseName = name.lowercase()
             val dropped = lowercaseName in NOT_FORWARDED_HEADERS ||
-                (host != LOCALHOST && lowercaseName in CAST_DEVICE_HEADERS)
+                (host != LOCALHOST && isCastDeviceHeader(lowercaseName))
             if (!dropped) builder.add(name, value)
         }
         // Compressed bodies don't map to byte ranges.
@@ -596,6 +606,11 @@ class VideoCacheProxy(
         // Hosts like Voe answer 403 to a cast device's user agent (CrKey), so the receiver's own
         // identity is never passed on; the source's headers or the app's user agent go instead.
         private val CAST_DEVICE_HEADERS = setOf("user-agent", "origin", "referer", "cookie")
+
+        // The receiver's Sec-Fetch-* and client hints describe its own page, a cross-site request,
+        // and some hosts (zilla-networks) refuse those; the video's own headers say what they expect.
+        private fun isCastDeviceHeader(lowercaseName: String) =
+            lowercaseName in CAST_DEVICE_HEADERS || lowercaseName.startsWith("sec-")
 
         // NanoHTTPD adds remote-addr and http-client-ip; the rest are about the local connection.
         private val NOT_FORWARDED_HEADERS = setOf(
