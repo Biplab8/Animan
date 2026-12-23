@@ -185,7 +185,7 @@ class AnimeLibraryUpdateNotifier(
             )
             setContentText(countsByReason.first())
             setStyle(NotificationCompat.BigTextStyle().bigText(countsByReason.joinToString("\n")))
-            setSmallIcon(R.drawable.ic_ani)
+            setSmallIcon(R.drawable.ic_ani_monochrome_launcher)
             setAutoCancel(true)
             setContentIntent(NotificationReceiver.openErrorLogPendingActivity(context, uri))
         }
