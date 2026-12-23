@@ -28,7 +28,7 @@ android {
     defaultConfig {
         applicationId = "com.biplab.animan"
 
-        versionCode = 6
+        versionCode = 7
         versionName = "0.3.0"
 
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
