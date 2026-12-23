@@ -51,6 +51,9 @@ class CastV2Channel private constructor(
     private val output = BufferedOutputStream(socket.getOutputStream())
     private val writeLock = Any()
     private val nextRequestId = AtomicInteger(1)
+
+    /** Id of the latest request sent; replies with an id up to it answer requests made by then. */
+    val lastRequestId: Int get() = nextRequestId.get() - 1
     private val pending = ConcurrentHashMap<Int, CompletableDeferred<CastV2Protocol.Envelope>>()
 
     private val _incoming = MutableSharedFlow<CastV2Message>(extraBufferCapacity = 64)
@@ -70,8 +73,7 @@ class CastV2Channel private constructor(
     /** The phone's address on the interface that reaches the receiver: what the receiver can fetch from. */
     val localAddress: InetAddress get() = socket.localAddress
 
-    @Volatile
-    private var lastReceivedAt = System.currentTimeMillis()
+    private val missedHeartbeats = AtomicInteger(0)
     private var readerJob: Job? = null
     private var heartbeatJob: Job? = null
 
@@ -80,7 +82,7 @@ class CastV2Channel private constructor(
             try {
                 while (isActive) {
                     val message = CastV2Message.readFrame(input)
-                    lastReceivedAt = System.currentTimeMillis()
+                    missedHeartbeats.set(0)
                     handle(message)
                 }
             } catch (e: Throwable) {
@@ -90,7 +92,7 @@ class CastV2Channel private constructor(
         heartbeatJob = scope.launch(Dispatchers.IO) {
             while (isActive && _isOpen.value) {
                 delay(HEARTBEAT_INTERVAL_MS)
-                if (System.currentTimeMillis() - lastReceivedAt > HEARTBEAT_TIMEOUT_MS) {
+                if (missedHeartbeats.incrementAndGet() > MAX_MISSED_HEARTBEATS) {
                     shutdown(IOException("Cast receiver stopped answering heartbeats"))
                     break
                 }
@@ -170,7 +172,7 @@ class CastV2Channel private constructor(
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val REQUEST_TIMEOUT_MS = 10_000L
         private const val HEARTBEAT_INTERVAL_MS = 5_000L
-        private const val HEARTBEAT_TIMEOUT_MS = 20_000L
+        private const val MAX_MISSED_HEARTBEATS = 4
         private const val HANDSHAKE_TIMEOUT_MS = 10_000
 
         /**

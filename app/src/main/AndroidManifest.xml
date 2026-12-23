@@ -64,6 +64,7 @@
 
         <activity
             android:name=".ui.main.MainActivity"
+            android:configChanges="orientation|screenLayout|screenSize|smallestScreenSize|keyboardHidden"
             android:exported="true"
             android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize"
@@ -239,6 +240,10 @@
             android:exported="false"
             android:theme="@style/Theme.AppCompat.NoActionBar"
             android:launchMode="singleTop" />
+        <activity android:name=".ui.player.cast.dlna.DlnaCastActivity"
+            android:exported="false"
+            android:theme="@style/Theme.AppCompat.NoActionBar"
+            android:launchMode="singleTop" />
         <activity android:name=".ui.player.cast.ExpandedControlsActivity"
             android:exported="false"
             android:theme="@style/Theme.AppCompat.NoActionBar"
@@ -377,6 +382,11 @@
 
         <service
             android:name=".util.LocalHttpServerService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <service
+            android:name=".ui.player.cast.CastProxyService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 

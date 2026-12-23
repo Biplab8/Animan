@@ -53,6 +53,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
 import androidx.media.AudioAttributesCompat
@@ -105,11 +106,14 @@ import `is`.xyz.mpv.MPVNode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
@@ -147,6 +151,7 @@ class PlayerActivity : BaseActivity() {
     /** Set once the user picks a rotation in the player; it then applies even on near-square screens. */
     private var orientationChosenInPlayer = false
     private val mpv by lazy { viewModel.mpv }
+    private var stopCommand: Job? = null
     val windowInsetsController by lazy { WindowCompat.getInsetsController(window, window.decorView) }
     val audioManager by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
 
@@ -224,6 +229,14 @@ class PlayerActivity : BaseActivity() {
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
         }
+
+        internal fun newDownloadQueueIntent(context: Context, queue: List<Pair<Long, Long>>): Intent {
+            val (animeId, episodeId) = queue.first()
+            return newIntent(context, animeId, episodeId)
+                .putExtra(DOWNLOAD_QUEUE, queue.flatMap { (title, item) -> listOf(title, item) }.toLongArray())
+        }
+
+        private const val DOWNLOAD_QUEUE = "download_queue"
         internal const val MPV_DIR = "mpv"
         private const val MPV_FONTS_DIR = "fonts"
     }
@@ -276,7 +289,10 @@ class PlayerActivity : BaseActivity() {
             viewModel.updateIsLoadingEpisode(true)
             viewModel.updateIsLoadingHosters(true)
 
-            val initResult = viewModel.init(animeId, episodeId, hostList, hostIndex, vidIndex)
+            val queue = intent.getLongArrayExtra(DOWNLOAD_QUEUE)
+                ?.asList()?.chunked(2)?.mapNotNull { pair -> if (pair.size == 2) pair[0] to pair[1] else null }
+                .orEmpty()
+            val initResult = viewModel.init(animeId, episodeId, hostList, hostIndex, vidIndex, queue)
             if (!initResult.second.getOrDefault(false)) {
                 val exception = initResult.second.exceptionOrNull() ?: IllegalStateException(
                     "Unknown error",
@@ -364,6 +380,18 @@ class PlayerActivity : BaseActivity() {
 
                     is PlayerViewModel.Event.ChangeEpisode -> {
                         changeEpisode(event.episodeId, event.autoPlay)
+                    }
+
+                    is PlayerViewModel.Event.ChangeDownloadTitle -> {
+                        if (viewModel.isLoadingEpisode.value) return@onEach
+                        viewModel.pause()
+                        viewModel.isLoading.update { true }
+                        viewModel.resetState()
+                        viewModel.cancelHosterVideoLinksJob()
+                        onNewIntent(
+                            newIntent(this@PlayerActivity, event.animeId, event.episodeId)
+                                .putExtra(DOWNLOAD_QUEUE, intent.getLongArrayExtra(DOWNLOAD_QUEUE)),
+                        )
                     }
 
                     is PlayerViewModel.Event.SetVideo -> {
@@ -467,7 +495,14 @@ class PlayerActivity : BaseActivity() {
         }
 
         if (!isRecreated) {
-            onNewIntent(this.intent)
+            val savedQueue = savedInstanceState?.getLongArray(DOWNLOAD_QUEUE)
+            val playbackIntent = if (savedQueue != null) {
+                newIntent(this, savedInstanceState.getLong("animeId"), savedInstanceState.getLong("episodeId"))
+                    .putExtra(DOWNLOAD_QUEUE, savedQueue)
+            } else {
+                intent
+            }
+            onNewIntent(playbackIntent)
         }
     }
 
@@ -496,7 +531,7 @@ class PlayerActivity : BaseActivity() {
         mpv.removeObserver(playerObserver)
         // On a configuration change the view model, and its mpv, are kept for the recreated activity
         if (!isChangingConfigurations) {
-            Thread { runCatching { mpv.close() } }.start()
+            closeMpvOnceUnused()
         }
         castManager.cleanup()
 
@@ -504,6 +539,25 @@ class PlayerActivity : BaseActivity() {
         updateDiscordRPC(exitingPlayer = true)
         // <-- AM (DISCORD)
         super.onDestroy()
+    }
+
+    /**
+     * Stops the video right away, but closes mpv only after the player's coroutines end. Cancelling
+     * them doesn't interrupt one that is already running, like the AniSkip request of a video that
+     * just loaded, and using a closed mpv exits the whole app.
+     */
+    private fun closeMpvOnceUnused() {
+        val mpvUsers = listOfNotNull(
+            stopCommand,
+            lifecycleScope.coroutineContext.job,
+            viewModel.viewModelScope.coroutineContext.job,
+        )
+        ProcessLifecycleOwner.get().lifecycleScope.launchIO {
+            // Leaving picture-in-picture doesn't stop it in onPause
+            runCatching { mpv.command("stop") }
+            mpvUsers.joinAll()
+            runCatching { mpv.close() }
+        }
     }
 
     override fun onPause() {
@@ -522,7 +576,9 @@ class PlayerActivity : BaseActivity() {
         viewModel.suspendStallWatchdog()
         if (isFinishing) {
             viewModel.deletePendingEpisodes()
-            Thread { runCatching { mpv.command("stop") } }.start()
+            stopCommand = ProcessLifecycleOwner.get().lifecycleScope.launchIO {
+                runCatching { mpv.command("stop") }
+            }
         } else {
             viewModel.pause()
         }
@@ -911,7 +967,11 @@ class PlayerActivity : BaseActivity() {
                 // as true, so its change never arrives and the spinner from the seek event stayed.
                 viewModel.isLoading.update { false }
                 // Read from mpv: the observed position can still be the previous file's
-                viewModel.onPlaybackRestart(playbackId, mpv.getPropertyDouble("time-pos")?.toFloat() ?: 0f)
+                viewModel.onPlaybackRestart(
+                    playbackId,
+                    mpv.getPropertyDouble("time-pos")?.toFloat() ?: 0f,
+                    mpv.getPropertyDouble("duration")?.toFloat() ?: 0f,
+                )
             }
 
             MPV.mpvEvent.MPV_EVENT_END_FILE -> {
@@ -1210,6 +1270,11 @@ class PlayerActivity : BaseActivity() {
         if (!isChangingConfigurations) {
             viewModel.onSaveInstanceStateNonConfigurationChange()
         }
+        intent.getLongArrayExtra(DOWNLOAD_QUEUE)?.let { queue ->
+            outState.putLongArray(DOWNLOAD_QUEUE, queue)
+            outState.putLong("animeId", intent.getLongExtra("animeId", -1L))
+            outState.putLong("episodeId", intent.getLongExtra("episodeId", -1L))
+        }
         super.onSaveInstanceState(outState)
     }
 
@@ -1268,19 +1333,16 @@ class PlayerActivity : BaseActivity() {
                         launchUI { toast(AYMR.strings.no_hosters) }
                     }
 
+                    viewModel.updateEpisodeNavigation()
+                    if (intent.hasExtra(DOWNLOAD_QUEUE) && episodeId != null) {
+                        intent.putExtra("episodeId", episodeId)
+                    }
                     if (isInPictureInPictureMode && pipEpisodeToasts) {
                         launchUI { toast(switchMethod.episodeTitle) }
                     }
                 }
             }
         }
-
-        viewModel.updateHasPreviousEpisode(
-            viewModel.getCurrentEpisodeIndex() != 0,
-        )
-        viewModel.updateHasNextEpisode(
-            viewModel.getCurrentEpisodeIndex() != viewModel.currentPlaylist.value.size - 1,
-        )
     }
 
     @OptIn(DelicateCoroutinesApi::class)

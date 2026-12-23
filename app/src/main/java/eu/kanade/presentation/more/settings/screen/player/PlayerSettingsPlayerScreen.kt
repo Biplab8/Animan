@@ -194,8 +194,8 @@ data object PlayerSettingsPlayerScreen : SearchableSettings {
                 hosterNames = savedHosters,
                 disabledNames = disabledHosters,
                 onConfirm = { order, disabledNames ->
-                    priorityPref.set(order.joinToString(", "))
-                    disabledPref.set(disabledNames.joinToString(", "))
+                    priorityPref.set(HosterPriority.joinNames(order))
+                    disabledPref.set(HosterPriority.joinNames(disabledNames))
                     showPriorityDialog = false
                 },
                 onDismissRequest = { showPriorityDialog = false },
@@ -546,12 +546,25 @@ data object PlayerSettingsPlayerScreen : SearchableSettings {
     private fun getCastGroup(playerPreferences: PlayerPreferences): Preference.PreferenceGroup {
         val enableCast = playerPreferences.enableCast()
         val castEnabled by enableCast.collectAsState()
+        val dlnaEnabled by playerPreferences.enableDlnaCast().collectAsState()
         return Preference.PreferenceGroup(
             title = stringResource(TLMR.strings.pref_category_cast),
             preferenceItems = persistentListOf(
                 Preference.PreferenceItem.SwitchPreference(
                     preference = enableCast,
                     title = stringResource(TLMR.strings.pref_enable_cast),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.enableDlnaCast(),
+                    title = stringResource(TLMR.strings.pref_enable_dlna_cast),
+                    subtitle = stringResource(TLMR.strings.pref_enable_dlna_cast_summary),
+                    enabled = castEnabled,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.dlnaAutoplayNext(),
+                    title = stringResource(TLMR.strings.pref_dlna_autoplay_next),
+                    subtitle = stringResource(TLMR.strings.pref_dlna_autoplay_next_summary),
+                    enabled = castEnabled && dlnaEnabled,
                 ),
                 Preference.PreferenceItem.ListPreference(
                     preference = playerPreferences.castControls(),
@@ -597,6 +610,12 @@ data object PlayerSettingsPlayerScreen : SearchableSettings {
                     enabled = castEnabled,
                 ),
                 Preference.PreferenceItem.SwitchPreference(
+                    preference = playerPreferences.castKeepQueueOnDrop(),
+                    title = stringResource(TLMR.strings.pref_cast_keep_queue_on_drop),
+                    subtitle = stringResource(TLMR.strings.pref_cast_keep_queue_on_drop_summary),
+                    enabled = castEnabled,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
                     preference = playerPreferences.googleCastCustomPicker(),
                     title = stringResource(TLMR.strings.pref_google_cast_custom_picker),
                     subtitle = stringResource(TLMR.strings.pref_google_cast_custom_picker_summary),
@@ -629,6 +648,8 @@ data object PlayerSettingsPlayerScreen : SearchableSettings {
         basePreferences: BasePreferences,
     ): Preference.PreferenceGroup {
         val alwaysUseExternalPlayer = playerPreferences.alwaysUseExternalPlayer()
+        val alwaysPlayOnCast = playerPreferences.alwaysPlayOnCast()
+        val castEnabled by playerPreferences.enableCast().collectAsState()
         val externalPlayerPreference = playerPreferences.externalPlayerPreference()
 
         val pm = basePreferences.context.packageManager
@@ -649,6 +670,12 @@ data object PlayerSettingsPlayerScreen : SearchableSettings {
                 Preference.PreferenceItem.SwitchPreference(
                     preference = alwaysUseExternalPlayer,
                     title = stringResource(AYMR.strings.pref_always_use_external_player),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = alwaysPlayOnCast,
+                    title = stringResource(TLMR.strings.pref_always_play_on_cast),
+                    subtitle = stringResource(TLMR.strings.pref_always_play_on_cast_summary),
+                    enabled = castEnabled,
                 ),
                 Preference.PreferenceItem.ListPreference(
                     preference = externalPlayerPreference,

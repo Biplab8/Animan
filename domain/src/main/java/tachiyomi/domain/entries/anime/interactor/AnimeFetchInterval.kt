@@ -5,6 +5,7 @@ import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.entries.anime.model.AnimeUpdate
 import tachiyomi.domain.items.episode.interactor.GetEpisodesByAnimeId
 import tachiyomi.domain.items.episode.model.Episode
+import tachiyomi.domain.library.service.LibraryPreferences
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -14,6 +15,7 @@ import kotlin.math.absoluteValue
 @Inject
 class AnimeFetchInterval(
     private val getEpisodesByAnimeId: GetEpisodesByAnimeId,
+    private val libraryPreferences: LibraryPreferences,
 ) {
 
     suspend fun toAnimeUpdate(
@@ -21,19 +23,27 @@ class AnimeFetchInterval(
         dateTime: ZonedDateTime,
         window: Pair<Long, Long>,
     ): AnimeUpdate {
-        val interval = anime.fetchInterval.takeIf { it < 0 } ?: calculateInterval(
-            episodes = getEpisodesByAnimeId.await(anime.id),
-            zone = dateTime.zone,
-        )
+        val episodes = if (anime.fetchInterval < 0) emptyList() else getEpisodesByAnimeId.await(anime.id)
+        val interval = anime.fetchInterval.takeIf { it < 0 } ?: calculateInterval(episodes, dateTime.zone)
         val currentWindow = if (window.first == 0L && window.second == 0L) {
             getWindow(ZonedDateTime.now())
         } else {
             window
         }
-        val nextUpdate = calculateNextUpdate(anime, interval, dateTime, currentWindow)
+        val nextUpdate = calculateNextUpdate(anime, interval, dateTime, currentWindow, latestReleaseAt(anime, episodes))
 
         return AnimeUpdate(id = anime.id, nextUpdate = nextUpdate, fetchInterval = interval)
     }
+
+    /**
+     * Sets a user-chosen interval of [days]. The anime is due on the next update, so the new
+     * interval counts from a check instead of from whenever the old one would have come.
+     */
+    fun customInterval(anime: Anime, days: Int, dateTime: ZonedDateTime): AnimeUpdate = AnimeUpdate(
+        id = anime.id,
+        fetchInterval = -days,
+        nextUpdate = dateTime.toLocalDate().atStartOfDay(dateTime.zone).toEpochSecond() * 1000,
+    )
 
     fun getWindow(dateTime: ZonedDateTime): Pair<Long, Long> {
         val today = dateTime.toLocalDate().atStartOfDay(dateTime.zone)
@@ -95,13 +105,28 @@ class AnimeFetchInterval(
         interval: Int,
         dateTime: ZonedDateTime,
         window: Pair<Long, Long>,
+        latestReleaseAt: Long,
     ): Long {
+        // A user-chosen interval counts from this check. Counting from the last new episode, like
+        // an estimated one, lands a day past the window whenever the check falls on a due day.
+        if (interval < 0) {
+            return dateTime.toLocalDate().atStartOfDay(dateTime.zone)
+                .plusDays(interval.absoluteValue.toLong())
+                .toEpochSecond() * 1000
+        }
+
+        // AniList stores the airing time in seconds. A past or missing one falls through to the estimate.
+        val airingAt = anime.nextEpisodeAiringAt * 1000
+        if (libraryPreferences.useTrackerAiringTime.get() && airingAt > dateTime.toInstant().toEpochMilli()) {
+            return airingAt
+        }
+
         if (anime.nextUpdate in window.first.rangeTo(window.second + 1)) {
             return anime.nextUpdate
         }
 
         val latestDate = ZonedDateTime.ofInstant(
-            if (anime.lastUpdate > 0) Instant.ofEpochMilli(anime.lastUpdate) else Instant.now(),
+            if (latestReleaseAt > 0) Instant.ofEpochMilli(latestReleaseAt) else Instant.now(),
             dateTime.zone,
         )
             .toLocalDate()
@@ -112,6 +137,15 @@ class AnimeFetchInterval(
                 ?: increaseInterval(interval, timeSinceLatest, increaseWhenOver = 10),
         )
         return latestDate.plusDays((cycle + 1) * interval.absoluteValue.toLong()).toEpochSecond(dateTime.offset) * 1000
+    }
+
+    // last_update stays the anchor. Entries restored or synced from another device have none, and
+    // counting from the check moves the prediction off the release day, so only then the newest
+    // episode stands in. Sources that date episodes in the future or not at all fall back to the check.
+    private fun latestReleaseAt(anime: Anime, episodes: List<Episode>): Long {
+        if (anime.lastUpdate > 0) return anime.lastUpdate
+        val now = System.currentTimeMillis()
+        return episodes.maxOfOrNull { it.dateUpload.takeIf { date -> date in 1..now } ?: 0L } ?: 0L
     }
 
     private fun increaseInterval(delta: Int, timeSinceLatest: Int, increaseWhenOver: Int): Int {

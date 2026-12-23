@@ -3,9 +3,11 @@ package eu.kanade.tachiyomi.util
 import android.annotation.SuppressLint
 import android.content.ContentResolver
 import android.net.Uri
+import eu.kanade.tachiyomi.ui.player.cache.ByteRange
 import fi.iki.elonen.NanoHTTPD
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
+import java.io.ByteArrayInputStream
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.net.URI
@@ -58,33 +60,57 @@ class LocalHttpServer(
             return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "File not found")
         }
 
-        val rangeHeader = session.headers["range"]
-        if (rangeHeader != null && fileLength > 0) {
+        // An unclamped end would announce more bytes than the file has and leave the receiver waiting.
+        val range = session.headers["range"]?.let { ByteRange.resolve(it, fileLength) }
+        // A probe only needs the headers; NanoHTTPD still announces the length it is given.
+        val inputStream = if (session.method == Method.HEAD) {
+            ByteArrayInputStream(ByteArray(0))
+        } else {
             try {
-                val range = rangeHeader.replace("bytes=", "").split("-")
-                val start = range.getOrNull(0)?.toLongOrNull() ?: 0L
-                val end = range.getOrNull(1)?.toLongOrNull() ?: (fileLength - 1)
-                val length = end - start + 1
-
-                val inputStream = contentResolver.openInputStream(uri)?.let(::tracked)
-                inputStream?.skip(start)
-
-                val response = newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mimeType, inputStream, length)
-                response.addHeader("Content-Range", "bytes $start-$end/$fileLength")
-                response.addHeader("Accept-Ranges", "bytes")
-                return response
+                contentResolver.openInputStream(uri)?.let(::tracked)
             } catch (e: Exception) {
-                logcat(LogPriority.ERROR, e) { "Error processing Range header" }
-            }
+                logcat(LogPriority.ERROR, e) { "Can't open $uri" }
+                null
+            } ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "File not found")
         }
 
-        val inputStream = contentResolver.openInputStream(uri)?.let(::tracked)
-        return if (inputStream != null) {
-            val response = newChunkedResponse(Response.Status.OK, mimeType, inputStream)
-            response.addHeader("Accept-Ranges", "bytes")
-            response
-        } else {
-            newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "File not found")
+        val response = when {
+            range != null -> {
+                skipFully(inputStream, range.first)
+                newFixedLengthResponse(
+                    Response.Status.PARTIAL_CONTENT,
+                    mimeType,
+                    inputStream,
+                    range.last - range.first + 1,
+                )
+                    .apply { addHeader("Content-Range", "bytes ${range.first}-${range.last}/$fileLength") }
+            }
+
+            // Receivers probe with HEAD or a plain GET first; without a length they can't seek to the
+            // index at the end of an MKV and read the whole file before playing.
+            fileLength > 0 -> newFixedLengthResponse(Response.Status.OK, mimeType, inputStream, fileLength)
+
+            else -> newChunkedResponse(Response.Status.OK, mimeType, inputStream)
+        }
+        return withCorsHeaders(response)
+    }
+
+    private fun withCorsHeaders(response: Response): Response = response.apply {
+        addHeader("Accept-Ranges", "bytes")
+        addHeader("Access-Control-Allow-Origin", "*")
+        addHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+    }
+
+    private fun skipFully(stream: InputStream, bytes: Long) {
+        var remaining = bytes
+        while (remaining > 0L) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                if (stream.read() == -1) break
+                remaining--
+            }
         }
     }
 

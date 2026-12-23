@@ -31,9 +31,11 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.material.icons.Icons
@@ -41,6 +43,8 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -50,12 +54,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -73,6 +81,9 @@ import eu.kanade.tachiyomi.ui.player.Sheets
 import eu.kanade.tachiyomi.ui.player.VideoAspect
 import eu.kanade.tachiyomi.ui.player.cast.CastBackend
 import eu.kanade.tachiyomi.ui.player.cast.components.CastSheet
+import eu.kanade.tachiyomi.ui.player.cast.components.ConnectedCast
+import eu.kanade.tachiyomi.ui.player.cast.components.rememberConnectedCast
+import eu.kanade.tachiyomi.ui.player.cast.dlna.openDlnaControls
 import eu.kanade.tachiyomi.ui.player.controls.components.BrightnessOverlay
 import eu.kanade.tachiyomi.ui.player.controls.components.BrightnessSlider
 import eu.kanade.tachiyomi.ui.player.controls.components.ControlsButton
@@ -111,6 +122,7 @@ fun PlayerControls(
     val layout by windowLayout.collectAsState()
     var showCastSheet by remember { mutableStateOf(false) }
     val castState by castManager.castState.collectAsState()
+    val dlnaConnected = rememberConnectedCast() == ConnectedCast.DLNA
 
     val context = androidx.compose.ui.platform.LocalContext.current
     val appGraph = remember(context) { context.appGraph }
@@ -121,6 +133,9 @@ fun PlayerControls(
     val subtitlePreferences = remember { appGraph.subtitlePreferences }
     val interactionSource = remember { MutableInteractionSource() }
     val controlsShown by viewModel.controlsShown.collectAsState()
+    val sheetShown by viewModel.sheetShown.collectAsState()
+    val currentPlayerUpdate by viewModel.playerUpdate.collectAsState()
+    val aspectRatio by playerPreferences.aspectState().collectAsState()
     val areControlsLocked by viewModel.areControlsLocked.collectAsState()
     val seekBarShown by viewModel.seekBarShown.collectAsState()
     val isSendingToCast by castManager.isLoading.collectAsState()
@@ -150,6 +165,16 @@ fun PlayerControls(
     val chapters = remember(indexedChapters) {
         indexedChapters.map { it.toSegment() }.toImmutableList()
     }
+
+    LaunchedEffect(currentPlayerUpdate, aspectRatio) {
+        if (currentPlayerUpdate is PlayerUpdates.DoubleSpeed || currentPlayerUpdate is PlayerUpdates.None) {
+            return@LaunchedEffect
+        }
+        delay(2000)
+        viewModel.playerUpdate.update { PlayerUpdates.None }
+    }
+    val moreSheetMessage = (currentPlayerUpdate as? PlayerUpdates.ShowText)?.value
+        .takeIf { sheetShown == Sheets.More }
 
     LaunchedEffect(
         controlsShown,
@@ -344,17 +369,8 @@ fun PlayerControls(
                     )
                 }
 
-                val currentPlayerUpdate by viewModel.playerUpdate.collectAsState()
-                val aspectRatio by playerPreferences.aspectState().collectAsState()
-                LaunchedEffect(currentPlayerUpdate, aspectRatio) {
-                    if (currentPlayerUpdate is PlayerUpdates.DoubleSpeed || currentPlayerUpdate is PlayerUpdates.None) {
-                        return@LaunchedEffect
-                    }
-                    delay(2000)
-                    viewModel.playerUpdate.update { PlayerUpdates.None }
-                }
                 AnimatedVisibility(
-                    currentPlayerUpdate !is PlayerUpdates.None,
+                    currentPlayerUpdate !is PlayerUpdates.None && moreSheetMessage == null,
                     enter = fadeIn(playerControlsEnterAnimationSpec()),
                     exit = fadeOut(playerControlsExitAnimationSpec()),
                     modifier = Modifier.constrainAs(playerUpdates) {
@@ -532,11 +548,12 @@ fun PlayerControls(
                         isEpisodeOnline = isEpisodeOnline,
                         onMoreClick = { viewModel.showSheet(Sheets.More) },
                         onMoreLongClick = { viewModel.showPanel(Panels.VideoFilters) },
-                        castState = castState,
-                        onCastClick = { showCastSheet = true },
+                        castState = if (dlnaConnected) CastManager.CastState.CONNECTED else castState,
+                        onCastClick = { if (dlnaConnected) openDlnaControls(context) else showCastSheet = true },
                         isCastEnabled = { playerPreferences.enableCast().get() },
                         useGoogleCastButton = castManager.backend == CastBackend.GOOGLE_CAST &&
-                            !playerPreferences.googleCastCustomPicker().get(),
+                            !playerPreferences.googleCastCustomPicker().get() &&
+                            !playerPreferences.enableDlnaCast().get(),
                         onSendToCastClick = { castManager.loadRemoteMedia() },
                         isSendingToCast = isSendingToCast,
                     )
@@ -636,7 +653,6 @@ fun PlayerControls(
             }
         }
 
-        val sheetShown by viewModel.sheetShown.collectAsState()
         val dismissSheet by viewModel.dismissSheet.collectAsState()
         val subtitles by viewModel.subtitleTracks.collectAsState()
         val selectedSubtitles by viewModel.selectedSubtitles.collectAsState()
@@ -725,6 +741,18 @@ fun PlayerControls(
             onDismissRequest = { viewModel.showSheet(Sheets.None) },
             dismissSheet = dismissSheet,
         )
+        moreSheetMessage?.let { message ->
+            Box(
+                modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(spacing.medium),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                Snackbar(
+                    modifier = Modifier.widthIn(max = 420.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                ) {
+                    Text(message)
+                }
+            }
+        }
         val panel by viewModel.panelShown.collectAsState()
         PlayerPanels(
             mpv = viewModel.mpv,

@@ -1,9 +1,12 @@
 package eu.kanade.tachiyomi.ui.player.cast.direct
 
 import android.content.Context
+import com.google.android.gms.cast.framework.CastContext
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
+import eu.kanade.tachiyomi.ui.player.cast.CastPlaybackSpeed
+import eu.kanade.tachiyomi.ui.player.cast.CastProxyService
 import eu.kanade.tachiyomi.ui.player.cast.CastVideoUrl
 import eu.kanade.tachiyomi.ui.player.cast.EpisodeCastSender
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
@@ -160,6 +163,7 @@ class DirectCastController(
                 }
                 _session.value = session
                 discovery.stop()
+                CastProxyService.start(appContext)
                 scope.launch {
                     val ended = session.awaitEnd()
                     logcat(LogPriority.INFO) { "Direct cast session ended: ${ended.endReason}" }
@@ -169,7 +173,12 @@ class DirectCastController(
                         _queue.value = DirectCastQueue()
                         _stoppedAtSeconds.value = null
                         // The LAN servers started for this receiver are not needed any more.
-                        CastVideoUrl.stop()
+                        val googleActive = runCatching {
+                            CastContext.getSharedInstance(appContext).sessionManager.currentCastSession?.let {
+                                it.isConnected || it.isConnecting
+                            } == true
+                        }.getOrDefault(false)
+                        if (!googleActive) CastVideoUrl.stop(appContext)
                     }
                 }
             }
@@ -194,8 +203,10 @@ class DirectCastController(
     suspend fun enqueue(loadRequest: String): Boolean {
         val media = state.value?.media
         val receiverFree = media == null || media.playerState == CastV2Protocol.PlayerState.IDLE
-        // Before the first status arrives, or while stopped, the queue's current video still counts.
-        val videoWaiting = _stoppedAtSeconds.value != null || (media == null && _queue.value.current != null)
+        // The receiver reports IDLE while it loads a video, so the current one counts until its end
+        // arrives; otherwise the next episode of a batch would replace it.
+        val videoWaiting = _stoppedAtSeconds.value != null ||
+            (_queue.value.current != null && (media == null || endTracker.isLoadedVideoActive))
         if (receiverFree && !videoWaiting && _queue.value.upcoming.isEmpty()) {
             play(loadRequest)
             return true
@@ -237,7 +248,7 @@ class DirectCastController(
         load(item)
     }
 
-    /** Sets the speed of what plays now and of every video loaded after it. */
+    /** Sets the speed of what plays now; see [CastPlaybackSpeed] for when it starts over. */
     suspend fun setPlaybackSpeed(speed: Float) {
         playerPreferences.castPlaybackSpeed().set(speed)
         if (state.value?.media != null) _session.value?.setPlaybackRate(speed.toDouble())
@@ -249,7 +260,13 @@ class DirectCastController(
         // A downloaded episode is served by the local server, which may have stopped while it waited.
         if (item.servedLocally) LocalHttpServerService.start(appContext)
         endTracker.onLoad(item.contentId)
-        session.load(item.loadRequest, playerPreferences.castPlaybackSpeed().get().toDouble(), startSeconds)
+        if (!_queue.value.isCurrentEpisode(item)) CastPlaybackSpeed(playerPreferences).startOver()
+        try {
+            session.load(item.loadRequest, playerPreferences.castPlaybackSpeed().get().toDouble(), startSeconds)
+        } catch (e: Throwable) {
+            endTracker.onLoadFailed()
+            throw e
+        }
         _stoppedAtSeconds.value = null
         _queue.update { current ->
             val queue = current.copy(failedIds = current.failedIds - item.id)

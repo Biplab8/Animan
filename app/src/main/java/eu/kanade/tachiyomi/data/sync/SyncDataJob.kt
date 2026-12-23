@@ -7,6 +7,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
+import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkInfo
@@ -14,6 +15,7 @@ import androidx.work.WorkQuery
 import androidx.work.WorkerParameters
 import dev.zacsweers.metro.Inject
 import eu.kanade.domain.sync.SyncPreferences
+import eu.kanade.tachiyomi.data.library.LibraryJobProgress
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.isRunning
@@ -35,6 +37,8 @@ class SyncDataJob(private val context: Context, workerParams: WorkerParameters) 
 
     @Inject private lateinit var notifier: SyncNotifier
 
+    @Inject private lateinit var libraryJobProgress: LibraryJobProgress
+
     @Suppress("TooGenericExceptionCaught")
     override suspend fun doWork(): Result {
         graph.inject(this)
@@ -48,15 +52,18 @@ class SyncDataJob(private val context: Context, workerParams: WorkerParameters) 
 
         setForegroundSafely()
 
+        libraryJobProgress.setSyncing(true)
         return try {
             syncManager.syncData()
             Result.success()
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
             notifier.showSyncError(e.message)
-            Result.failure()
+            // A failure would cancel the rest of a chain, and the library update shouldn't depend on the sync server.
+            if (tags.contains(TAG_CHAINED)) Result.success() else Result.failure()
         } finally {
             context.cancelNotification(Notifications.ID_RESTORE_PROGRESS)
+            libraryJobProgress.setSyncing(false)
         }
     }
 
@@ -76,6 +83,14 @@ class SyncDataJob(private val context: Context, workerParams: WorkerParameters) 
         private const val TAG_JOB = "SyncDataJob"
         private const val TAG_AUTO = "$TAG_JOB:auto"
         const val TAG_MANUAL = "$TAG_JOB:manual"
+        private const val TAG_CHAINED = "$TAG_JOB:chained"
+
+        /** A sync to chain before or after another job, such as a manual library update. */
+        fun chainedRequest(): OneTimeWorkRequest = OneTimeWorkRequestBuilder<SyncDataJob>()
+            .addTag(TAG_JOB)
+            .addTag(TAG_MANUAL)
+            .addTag(TAG_CHAINED)
+            .build()
 
         fun isRunning(context: Context): Boolean {
             return context.workManager.isRunning(TAG_JOB)

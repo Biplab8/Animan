@@ -112,6 +112,8 @@ class PlayerPreferences(
     // External player
 
     fun enableCast() = preferenceStore.getBoolean("pref_enable_cast", false)
+    fun enableDlnaCast() = preferenceStore.getBoolean("pref_enable_dlna_cast", false)
+    fun dlnaAutoplayNext() = preferenceStore.getBoolean("pref_dlna_autoplay_next", true)
 
     fun castControls() = preferenceStore.getEnum("pref_cast_controls", CastControls.MINI_PLAYER)
 
@@ -119,6 +121,9 @@ class PlayerPreferences(
     fun castTappedEpisodes() = preferenceStore.getBoolean("pref_cast_tapped_episodes", true)
 
     fun castSendMode() = preferenceStore.getEnum("pref_cast_send_mode", CastSendMode.ASK)
+
+    /** Tapped episodes go to a cast device, connecting to one first when none is. */
+    fun alwaysPlayOnCast() = preferenceStore.getBoolean("pref_always_play_on_cast", false)
 
     /** Episodes sent to a cast device skip AV1 videos when another server has one it can play. */
     fun castSkipAv1Videos() = preferenceStore.getBoolean("pref_cast_skip_av1_videos", true)
@@ -141,6 +146,9 @@ class PlayerPreferences(
     fun castQueueAutoplay() = preferenceStore.getBoolean("pref_cast_queue_autoplay", true)
 
     fun castRetryOtherServer() = preferenceStore.getBoolean("pref_cast_retry_other_server", true)
+
+    /** Keeps the Google Cast queue when the connection drops on its own, so it can be resumed. */
+    fun castKeepQueueOnDrop() = preferenceStore.getBoolean("pref_cast_keep_queue_on_drop", true)
 
     fun alwaysUseExternalPlayer() = preferenceStore.getBoolean(
         "pref_always_use_external_player",

@@ -8,6 +8,7 @@ import android.app.assist.AssistContent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -86,6 +87,7 @@ import eu.kanade.presentation.components.AppStateBanners
 import eu.kanade.presentation.components.DownloadedOnlyBannerBackgroundColor
 import eu.kanade.presentation.components.IncognitoModeBannerBackgroundColor
 import eu.kanade.presentation.components.IndexingBannerBackgroundColor
+import eu.kanade.presentation.components.libraryprogress.LibraryProgressBannerBackgroundColor
 import eu.kanade.presentation.more.AppMigratingScreen
 import eu.kanade.presentation.more.settings.screen.browse.ExtensionStoreDeepLinkEvent
 import eu.kanade.presentation.more.settings.screen.openSettings
@@ -99,6 +101,8 @@ import eu.kanade.tachiyomi.data.connections.discord.DiscordRpcManager
 import eu.kanade.tachiyomi.data.connections.discord.DiscordScreen
 import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadCache
 import eu.kanade.tachiyomi.data.download.manga.MangaDownloadCache
+import eu.kanade.tachiyomi.data.library.LibraryJobCanceller
+import eu.kanade.tachiyomi.data.library.LibraryJobProgress
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.data.updater.AppUpdateChecker
@@ -115,6 +119,7 @@ import eu.kanade.tachiyomi.ui.player.cast.components.CastBubble
 import eu.kanade.tachiyomi.util.system.dpToPx
 import eu.kanade.tachiyomi.util.system.isNavigationBarNeedsScrim
 import eu.kanade.tachiyomi.util.system.openInBrowser
+import eu.kanade.tachiyomi.util.system.requiresTabletUi
 import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.system.updaterEnabled
 import eu.kanade.tachiyomi.util.view.setComposeContent
@@ -199,7 +204,26 @@ class MainActivity : BaseActivity() {
 
     private val graph: AppGraph by lazy { metroGraph() }
 
+    private var tabletUiLayout = false
+
+    override fun attachBaseContext(newBase: Context) {
+        tabletUiLayout = newBase.resources.configuration.requiresTabletUi(newBase.appGraph.uiPreferences)
+        super.attachBaseContext(newBase)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // The tablet layout is fixed in the base context when the activity attaches, so a rotation
+        // that flips it would leave the wrong one. Recreating only then keeps a plain rotation (like
+        // coming back from the landscape player) from rebuilding the whole screen.
+        if (newConfig.requiresTabletUi(appGraph.uiPreferences) != tabletUiLayout) {
+            recreate()
+        }
+    }
+
     @Inject lateinit var libraryPreferences: LibraryPreferences
+
+    @Inject lateinit var libraryJobProgress: LibraryJobProgress
 
     @Inject lateinit var preferences: BasePreferences
 
@@ -301,9 +325,15 @@ class MainActivity : BaseActivity() {
             val downloadOnly by preferences.downloadedOnly.collectAsState()
             val indexing by downloadCache.isInitializing.collectAsState()
             val indexingAnime by animeDownloadCache.isInitializing.collectAsState()
+            val showProgressBanner by libraryPreferences.showProgressBanner.collectAsState()
+            val progressBannerStyle by libraryPreferences.progressBannerStyle.collectAsState()
+            val progressBannerExpanded by libraryPreferences.progressBannerExpanded.collectAsState()
+            val libraryJobs by libraryJobProgress.state.collectAsState()
+            val progressBannerVisible = showProgressBanner && !libraryJobs.isIdle
 
             val isSystemInDarkTheme = isSystemInDarkTheme()
             val statusBarBackgroundColor = when {
+                progressBannerVisible -> LibraryProgressBannerBackgroundColor
                 indexing || indexingAnime -> IndexingBannerBackgroundColor
                 downloadOnly -> DownloadedOnlyBannerBackgroundColor
                 incognito || incognitoAnime -> IncognitoModeBannerBackgroundColor
@@ -363,6 +393,13 @@ class MainActivity : BaseActivity() {
                             downloadedOnlyMode = downloadOnly,
                             incognitoMode = incognito || incognitoAnime,
                             indexing = indexing || indexingAnime,
+                            libraryJobs = libraryJobs.takeIf { showProgressBanner },
+                            progressBannerStyle = progressBannerStyle,
+                            progressBannerExpanded = progressBannerExpanded,
+                            onProgressBannerExpandedChange = libraryPreferences.progressBannerExpanded::set,
+                            onCancelLibraryJobs = {
+                                lifecycleScope.launchIO { LibraryJobCanceller.cancelUpdatesAndSync(applicationContext) }
+                            },
                             modifier = Modifier.windowInsetsPadding(scaffoldInsets),
                         )
                     },
@@ -1044,7 +1081,7 @@ class MainActivity : BaseActivity() {
 
 // Splash screen
 private const val SPLASH_MIN_DURATION = 500 // ms
-private const val SPLASH_MAX_DURATION = 5000 // ms
+private const val SPLASH_MAX_DURATION = 2000 // ms
 private const val SPLASH_EXIT_ANIM_DURATION = 400L // ms
 
 private val MIGRATING_SCREEN_MIN_DURATION = 1.seconds

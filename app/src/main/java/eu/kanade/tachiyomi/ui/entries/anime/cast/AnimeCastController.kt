@@ -6,19 +6,23 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import eu.kanade.presentation.entries.anime.components.cast.CastEpisode
 import eu.kanade.presentation.entries.anime.components.cast.CastSendState
 import eu.kanade.presentation.entries.anime.components.cast.rememberCastSendState
 import eu.kanade.tachiyomi.ui.player.CastManager
 import eu.kanade.tachiyomi.ui.player.cast.CastBackend
 import eu.kanade.tachiyomi.ui.player.cast.CastControls
+import eu.kanade.tachiyomi.ui.player.cast.canPickCastDevice
 import eu.kanade.tachiyomi.ui.player.cast.castWhenConnected
 import eu.kanade.tachiyomi.ui.player.cast.components.ConnectedCast
 import eu.kanade.tachiyomi.ui.player.cast.components.rememberConnectedCast
+import eu.kanade.tachiyomi.ui.player.cast.dlna.openDlnaControls
 import eu.kanade.tachiyomi.ui.player.cast.openCastControls
 import mihon.app.di.appGraph
 import tachiyomi.domain.entries.anime.model.Anime
@@ -36,18 +40,19 @@ class AnimeCastController internal constructor(
     internal var castEnabled by mutableStateOf(false)
     internal var controls by mutableStateOf(CastControls.MINI_PLAYER)
     internal var tapToCast by mutableStateOf(false)
+    internal var alwaysCast by mutableStateOf(false)
 
     /** The cast sheet with the device list, for either backend. */
     var showDevicePicker by mutableStateOf(false)
         private set
 
-    // Episodes asked for before a cast device was picked, sent once it connects.
-    private var episodesAwaitingDevice: Pair<Anime, List<Episode>>? = null
+    private var actionAwaitingDevice: (() -> Unit)? = null
 
-    // Google Cast's own dialog, if the user turned off the cast sheet for it.
+    // Google Cast's own dialog, if the user turned off the cast sheet for it. It can't list DLNA receivers.
     private val usesGooglePicker
         get() = castManager.backend != CastBackend.DIRECT &&
-            !context.appGraph.playerPreferences.googleCastCustomPicker().get()
+            !context.appGraph.playerPreferences.googleCastCustomPicker().get() &&
+            !context.appGraph.playerPreferences.enableDlnaCast().get()
 
     val isConnected get() = connected != ConnectedCast.NONE
 
@@ -57,39 +62,105 @@ class AnimeCastController internal constructor(
 
     val canSendEpisodes get() = castEnabled
 
-    /** Whether a tapped episode goes to the cast device instead of the player. */
-    val castsTappedEpisodes get() = castEnabled && tapToCast && isConnected
+    /** Whether a tapped episode goes to a cast device instead of the player, connecting to one if needed. */
+    val castsTappedEpisodes get() = castEnabled && (alwaysCast || (tapToCast && isConnected))
 
     fun onCastButtonClicked() {
         when (connected) {
             ConnectedCast.NONE -> if (usesGooglePicker) castWhenConnected(context) {} else showDevicePicker = true
             ConnectedCast.GOOGLE_CAST -> openCastControls(context, direct = false)
             ConnectedCast.DIRECT -> openCastControls(context, direct = true)
+            ConnectedCast.DLNA -> openDlnaControls(context)
         }
     }
 
     fun dismissDevicePicker() {
         showDevicePicker = false
-        episodesAwaitingDevice = null
+        actionAwaitingDevice = null
+        dlnaLoad = DlnaLoad.NONE
     }
 
     /** Sends [episodes], asking play now or queue even when a choice was saved if [ask]. */
-    fun send(anime: Anime, episodes: List<Episode>, ask: Boolean = false) {
-        if (!isConnected && !usesGooglePicker) {
-            episodesAwaitingDevice = anime to episodes
-            showDevicePicker = true
-            return
+    fun send(anime: Anime, episodes: List<Episode>, ask: Boolean = false) =
+        send(episodes.map { CastEpisode(anime, it) }, ask)
+
+    /**
+     * Sends [episodes], which may belong to different anime, connecting to a device first if needed.
+     *
+     * @param onDispatched runs once the episodes are actually sent, not when the device picker,
+     * the cast sheet or Google's own, is dismissed.
+     */
+    fun send(
+        episodes: List<CastEpisode>,
+        ask: Boolean = false,
+        toQueue: Boolean = false,
+        onDispatched: () -> Unit = {},
+    ) {
+        val sendAll = { sendState.send(episodes, ask = ask, toQueue = toQueue, onDispatched = onDispatched) }
+        when {
+            isConnected -> sendAll()
+
+            usesGooglePicker -> castWhenConnected(context) { sendAll() }
+
+            else -> {
+                actionAwaitingDevice = sendAll
+                showDevicePicker = true
+            }
         }
-        sendState.send(anime, episodes, ask = ask)
     }
 
-    internal fun onConnectionChanged() {
-        if (!isConnected) return
-        showDevicePicker = false
-        val (anime, episodes) = episodesAwaitingDevice ?: return
-        episodesAwaitingDevice = null
-        sendState.send(anime, episodes)
+    internal fun whenConnected(action: () -> Unit) {
+        when {
+            isConnectedToCurrentBackend -> action()
+
+            usesGooglePicker && canPickCastDevice(context) -> castWhenConnected(context) { action() }
+
+            else -> {
+                actionAwaitingDevice = action
+                showDevicePicker = true
+            }
+        }
     }
+
+    // A DLNA receiver is picked in the same sheet as either cast backend.
+    private val isConnectedToCurrentBackend: Boolean
+        get() = connected == ConnectedCast.DLNA || if (castManager.backend == CastBackend.DIRECT) {
+            connected == ConnectedCast.DIRECT
+        } else {
+            connected == ConnectedCast.GOOGLE_CAST
+        }
+
+    internal fun onConnectionChanged() {
+        if (!isConnectedToCurrentBackend) return
+        val action = actionAwaitingDevice
+        if (connected == ConnectedCast.DLNA && action != null) {
+            // DLNA connects in no time but loads the episode for seconds: the sheet shows that, and
+            // a failure, until the TV plays it.
+            actionAwaitingDevice = null
+            dlnaLoad = DlnaLoad.AWAITED
+            action()
+            return
+        }
+        dismissDevicePicker()
+        action?.invoke()
+    }
+
+    internal fun onDlnaLoadingChanged(loading: Boolean) {
+        dlnaLoad = when {
+            dlnaLoad == DlnaLoad.AWAITED && loading -> DlnaLoad.RUNNING
+
+            dlnaLoad == DlnaLoad.RUNNING && !loading -> {
+                if (context.appGraph.dlnaPlayback.lastSendSucceeded) dismissDevicePicker()
+                DlnaLoad.NONE
+            }
+
+            else -> dlnaLoad
+        }
+    }
+
+    private var dlnaLoad = DlnaLoad.NONE
+
+    private enum class DlnaLoad { NONE, AWAITED, RUNNING }
 }
 
 @Composable
@@ -106,8 +177,12 @@ fun rememberAnimeCastController(): AnimeCastController {
     val preferences = graph.playerPreferences
     controller.connected = rememberConnectedCast()
     LaunchedEffect(controller.connected) { controller.onConnectionChanged() }
+    val dlnaState by graph.dlnaPlayback.state.collectAsState()
+    val dlnaLoading = dlnaState.busy || dlnaState.connecting != null
+    LaunchedEffect(dlnaLoading) { controller.onDlnaLoadingChanged(dlnaLoading) }
     controller.castEnabled = preferences.enableCast().collectAsState().value
     controller.controls = preferences.castControls().collectAsState().value
     controller.tapToCast = preferences.castTappedEpisodes().collectAsState().value
+    controller.alwaysCast = preferences.alwaysPlayOnCast().collectAsState().value
     return controller
 }

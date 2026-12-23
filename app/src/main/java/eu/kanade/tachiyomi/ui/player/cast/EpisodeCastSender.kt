@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
+import com.google.android.gms.cast.MediaQueueData
 import com.google.android.gms.cast.MediaQueueItem
 import com.google.android.gms.cast.MediaStatus
 import com.google.android.gms.cast.framework.CastContext
@@ -13,15 +14,22 @@ import com.google.android.gms.common.api.PendingResult
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.ui.player.cast.direct.DirectCastActivity
+import eu.kanade.tachiyomi.ui.player.cast.dlna.DlnaEpisodeVideo
+import eu.kanade.tachiyomi.ui.player.cast.dlna.DlnaMedia
+import eu.kanade.tachiyomi.ui.player.cast.dlna.DlnaQueueItem
+import eu.kanade.tachiyomi.ui.player.cast.dlna.openDlnaControls
 import eu.kanade.tachiyomi.ui.player.loader.EpisodeLoader
 import eu.kanade.tachiyomi.ui.player.loader.HosterLoader
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import logcat.LogPriority
 import mihon.app.di.appGraph
+import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.core.common.util.system.logcat
@@ -60,6 +68,11 @@ class EpisodeCastSender(private val context: Context) {
     ): Boolean {
         CastTriedServers.forget(episode.id)
         video?.let { CastTriedServers.add(episode.id, CastTriedServers.serverOf(it)) }
+        // Same order as the controls shown (rememberConnectedCast): a direct session wins over DLNA.
+        val dlnaConnected = graph.dlnaPlayback.state.value.renderer != null
+        if (dlnaConnected && graph.directCastController.session.value == null) {
+            return sendToDlna(anime, episode, video, mode, quiet)
+        }
         val castVideo = video ?: withIOContext { bestVideo(anime, episode) }
         if (castVideo == null) {
             if (!quiet) context.toast(TLMR.strings.cast_episode_no_video)
@@ -71,6 +84,102 @@ class EpisodeCastSender(private val context: Context) {
         if (usesDirectCast(context)) return withUIContext { sendToDirectCast(mediaInfo, startMs, mode, quiet) }
         val session = withUIContext { awaitSession() } ?: return false
         return sendToGoogleCastWithRetries(session, episode.id, loadRequest(mediaInfo, startMs), mode, quiet)
+    }
+
+    internal suspend fun enqueueDownloads(downloads: List<DownloadedCastEpisode>): Int {
+        if (downloads.isEmpty()) return 0
+        val direct = usesDirectCast(context)
+        if (direct && graph.directCastController.session.value == null) {
+            context.toast(TLMR.strings.cast_not_connected)
+            return 0
+        }
+        val client = if (direct) null else withUIContext { awaitSession()?.remoteMediaClient }
+        if (!direct && client == null) return 0
+
+        val mediaBuilder = CastMediaBuilder(context)
+        val firstAnime = downloads.first().anime
+        val queueTitle = if (downloads.all { it.anime.id == firstAnime.id }) {
+            firstAnime.title
+        } else {
+            context.stringResource(TLMR.strings.downloads_library_title)
+        }
+        var queued = 0
+        var castQueueLoaded = false
+        for (batch in downloads.chunked(30)) {
+            val items = batch.mapNotNull { (anime, episode, video) ->
+                try {
+                    CastTriedServers.forget(episode.id)
+                    CastTriedServers.add(episode.id, CastTriedServers.serverOf(video))
+                    val media = mediaBuilder.buildMediaInfo(video, castEpisodeInfo(anime, episode))
+                    MediaQueueItem.Builder(media)
+                        .setAutoplay(true)
+                        .setStartTime(startPositionMs(episode) / 1000.0)
+                        .build()
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    logcat(LogPriority.ERROR, error) { "Cast: couldn't prepare download for episode ${episode.id}" }
+                    null
+                }
+            }
+            if (items.isEmpty()) continue
+
+            if (direct) {
+                for (item in items) {
+                    val media = item.media ?: continue
+                    val sent = withUIContext {
+                        sendToDirectCast(
+                            media,
+                            (item.startTime * 1000).toLong(),
+                            CastSendMode.ADD_TO_QUEUE,
+                            quiet = true,
+                        )
+                    }
+                    if (!sent) return queued
+                    queued++
+                }
+            } else if (client != null) {
+                val sent =
+                    withUIContext {
+                        enqueueGoogleDownloads(client, queueTitle, items, castQueueLoaded)
+                    }
+                if (!sent) return queued
+                castQueueLoaded = true
+                queued += items.size
+            }
+        }
+        return queued
+    }
+
+    private suspend fun enqueueGoogleDownloads(
+        client: RemoteMediaClient,
+        title: String,
+        items: List<MediaQueueItem>,
+        alreadyLoaded: Boolean,
+    ): Boolean {
+        val playerState = client.mediaStatus?.playerState
+        val append = alreadyLoaded || (playerState != null && playerState != MediaStatus.PLAYER_STATE_IDLE) ||
+            client.mediaQueue.itemCount > 0
+        val result = if (append) {
+            client.queueInsertItems(items.toTypedArray(), MediaQueueItem.INVALID_ITEM_ID, null).awaitResult()
+        } else {
+            val queue = MediaQueueData.Builder()
+                .setName(title)
+                .setItems(items)
+                .setStartIndex(0)
+                .setStartTime((items.first().startTime * 1000).toLong())
+                .build()
+            val request = MediaLoadRequestData.Builder()
+                .setQueueData(queue)
+                .setAutoplay(true)
+                .setPlaybackRate(CastPlaybackSpeed(graph.playerPreferences).forLoad(client, items.first().media))
+                .build()
+            client.load(request).awaitResult()
+        }
+        if (result.status.isSuccess && !append) {
+            context.startActivity(Intent(context, ExpandedControlsActivity::class.java))
+        }
+        if (!result.status.isSuccess) logcat(LogPriority.ERROR) { "Cast: couldn't queue downloads: ${result.status}" }
+        return result.status.isSuccess
     }
 
     // The device may still refuse a link that passed the check; it then gets the same retries as
@@ -103,12 +212,57 @@ class EpisodeCastSender(private val context: Context) {
      * Null once those ran out or no video was found.
      */
     suspend fun retryRequest(episodeId: Long): MediaLoadRequestData? {
+        val retry = nextRetry(episodeId) ?: return null
+        val mediaInfo = CastMediaBuilder(
+            context,
+        ).buildMediaInfo(retry.video, castEpisodeInfo(retry.anime, retry.episode))
+        return loadRequest(mediaInfo, startPositionMs(retry.episode))
+    }
+
+    /**
+     * The video of [episodeId] for a DLNA renderer, resolved now because links expire. With [retry]
+     * it follows the same rule as [retryRequest]: a fresh link first, then other servers.
+     * Null when the episode has no video left to try.
+     */
+    internal suspend fun dlnaVideo(episodeId: Long, retry: Boolean): DlnaEpisodeVideo? {
+        if (retry) return nextRetry(episodeId)?.let { DlnaEpisodeVideo(it.video, startPositionMs(it.episode) / 1000.0) }
+        CastTriedServers.forget(episodeId)
+        val episode = graph.getEpisode.await(episodeId) ?: return null
+        val anime = graph.getAnime.await(episode.animeId) ?: return null
+        val video = withIOContext { bestVideo(anime, episode) } ?: return null
+        return DlnaEpisodeVideo(video, startPositionMs(episode) / 1000.0)
+    }
+
+    /**
+     * Whether the [video] handed over by the player can be cast: its link may have expired while
+     * it sat paused, and AV1 streams don't decode on DLNA TVs. A rejected one counts as a tried
+     * server, so another server is picked instead.
+     */
+    private suspend fun stillCastable(episodeId: Long, video: Video): Boolean {
+        if (!skipsAv1 && !checksLinks) return true
+        val probe = codecProbe.probe(video)
+        val castable = when (probe) {
+            CastVideoProbe.PLAYABLE -> true
+            CastVideoProbe.AV1 -> !skipsAv1
+            CastVideoProbe.BROKEN -> !checksLinks
+        }
+        if (!castable) CastTriedServers.add(episodeId, CastTriedServers.serverOf(video))
+        return castable
+    }
+
+    private fun dropCachedLinks(anime: Anime, episode: Episode) {
+        graph.animeSourceManager.get(anime.source)?.let { EpisodeLoader.invalidateCache(context, episode, it) }
+    }
+
+    private class RetriedVideo(val anime: Anime, val episode: Episode, val video: Video)
+
+    private suspend fun nextRetry(episodeId: Long): RetriedVideo? {
         val retry = CastTriedServers.nextRetry(episodeId)
         if (retry > MAX_OTHER_SERVERS) return null
         val episode = graph.getEpisode.await(episodeId) ?: return null
         val anime = graph.getAnime.await(episode.animeId) ?: return null
         // Cached links of every server may have expired just the same.
-        graph.animeSourceManager.get(anime.source)?.let { EpisodeLoader.invalidateCache(context, episode, it) }
+        dropCachedLinks(anime, episode)
         val video = withIOContext {
             if (retry == 0) {
                 bestVideo(anime, episode, excluded = emptySet(), preferred = CastTriedServers.lastOf(episodeId))
@@ -116,8 +270,47 @@ class EpisodeCastSender(private val context: Context) {
                 bestVideo(anime, episode)
             }
         } ?: return null
-        val mediaInfo = CastMediaBuilder(context).buildMediaInfo(video, castEpisodeInfo(anime, episode))
-        return loadRequest(mediaInfo, startPositionMs(episode))
+        return RetriedVideo(anime, episode, video)
+    }
+
+    // The renderer plays one video at a time: the app keeps the queue and sends each episode when its
+    // turn comes. The video is resolved inside the send, so the controls show it loading meanwhile.
+    private suspend fun sendToDlna(
+        anime: Anime,
+        episode: Episode,
+        video: Video?,
+        mode: CastSendMode,
+        quiet: Boolean,
+    ): Boolean {
+        val playback = graph.dlnaPlayback
+        val renderer = playback.state.value.renderer ?: return false
+        val item = DlnaQueueItem(
+            media = DlnaMedia(title = anime.title, subtitle = episode.name, imageUrl = anime.thumbnailUrl),
+            episodeId = episode.id,
+            sourceId = anime.source,
+        )
+        if (mode == CastSendMode.ADD_TO_QUEUE && playback.state.value.hasActiveVideo) {
+            withUIContext { playback.enqueue(item) }
+            if (!quiet) context.toast(TLMR.strings.cast_video_added_to_queue)
+            return true
+        }
+        val job = withUIContext {
+            playback.send(
+                renderer = renderer,
+                item = item,
+                startSeconds = startPositionMs(episode) / 1000.0,
+                getVideo = {
+                    video?.takeIf { stillCastable(episode.id, it) }
+                        ?: withIOContext { bestVideo(anime, episode) }
+                },
+                source = { graph.animeSourceManager.get(anime.source) as? AnimeHttpSource },
+                onPlaying = { openDlnaControls(context) },
+            )
+        } ?: return false
+        job.join()
+        val sent = playback.lastSendSucceeded
+        if (!sent && !quiet) context.toast(TLMR.strings.cast_error_loading)
+        return sent
     }
 
     private fun castEpisodeInfo(anime: Anime, episode: Episode) = CastEpisodeInfo(
@@ -127,6 +320,27 @@ class EpisodeCastSender(private val context: Context) {
         episodeName = episode.name,
         thumbnailUrl = anime.thumbnailUrl,
     )
+
+    /** Whether a cast device of any backend is still connected, e.g. to stop sending a batch after a disconnect. */
+    internal suspend fun hasConnectedDevice(): Boolean = when {
+        graph.dlnaPlayback.state.value.renderer != null -> true
+
+        usesDirectCast(context) -> graph.directCastController.session.value != null
+
+        // A suspended session reconnecting (Wi-Fi blip, microG) hasn't disconnected yet.
+        else -> withUIContext {
+            runCatching {
+                CastContext.getSharedInstance(context).sessionManager.currentCastSession
+                    ?.let { it.isConnected || it.isConnecting }
+            }.getOrNull() == true
+        }
+    }
+
+    /** Returns once a device that was connected (or gets connected meanwhile) disconnects. */
+    internal suspend fun awaitDisconnect() {
+        while (!hasConnectedDevice()) delay(CONNECTION_POLL_MS)
+        while (hasConnectedDevice()) delay(CONNECTION_POLL_MS)
+    }
 
     // Null when the user backs out of the device picker, which never reports it.
     private suspend fun awaitSession(): CastSession? = withTimeoutOrNull(DEVICE_PICK_TIMEOUT) {
@@ -196,11 +410,15 @@ class EpisodeCastSender(private val context: Context) {
         return if (episode.seen && !keepsPosition) 0L else episode.lastSecondSeen
     }
 
-    private fun loadRequest(mediaInfo: MediaInfo, startMs: Long) = MediaLoadRequestData.Builder()
+    private fun loadRequest(
+        mediaInfo: MediaInfo,
+        startMs: Long,
+        playbackRate: Double = graph.playerPreferences.castPlaybackSpeed().get().toDouble(),
+    ) = MediaLoadRequestData.Builder()
         .setMediaInfo(mediaInfo)
         .setAutoplay(true)
         .setCurrentTime(startMs)
-        .setPlaybackRate(graph.playerPreferences.castPlaybackSpeed().get().toDouble())
+        .setPlaybackRate(playbackRate)
         .build()
 
     private suspend fun sendToDirectCast(
@@ -211,7 +429,7 @@ class EpisodeCastSender(private val context: Context) {
     ): Boolean {
         val controller = graph.directCastController
         if (controller.session.value == null) {
-            context.toast(TLMR.strings.cast_not_connected)
+            if (!quiet) context.toast(TLMR.strings.cast_not_connected)
             return false
         }
         val request = loadRequest(mediaInfo, startMs).toJson().toString()
@@ -266,7 +484,8 @@ class EpisodeCastSender(private val context: Context) {
             }
             return result.status.isSuccess
         }
-        val result = client.load(loadRequest(mediaInfo, startMs)).awaitResult()
+        val playbackRate = CastPlaybackSpeed(graph.playerPreferences).forLoad(client, mediaInfo)
+        val result = client.load(loadRequest(mediaInfo, startMs, playbackRate)).awaitResult()
         if (result.status.isSuccess) {
             context.startActivity(Intent(context, ExpandedControlsActivity::class.java))
         } else {
@@ -280,12 +499,14 @@ class EpisodeCastSender(private val context: Context) {
         suspendCancellableCoroutine { continuation -> setResultCallback { continuation.resume(it) } }
 
     companion object {
+        private const val CONNECTION_POLL_MS = 1_000L
         private const val MAX_OTHER_SERVERS = 2
         private val DEVICE_PICK_TIMEOUT = 2.minutes
 
-        /** Whether a cast device is connected, through either backend. */
+        /** Whether a cast device is connected, through any backend. */
         fun isConnected(context: Context): Boolean {
             if (context.appGraph.directCastController.session.value != null) return true
+            if (context.appGraph.dlnaPlayback.state.value.renderer != null) return true
             val castContext = runCatching { CastContext.getSharedInstance(context) }.getOrNull() ?: return false
             return castContext.sessionManager.currentCastSession?.isConnected == true
         }
@@ -301,3 +522,5 @@ class EpisodeCastSender(private val context: Context) {
         }
     }
 }
+
+internal data class DownloadedCastEpisode(val anime: Anime, val episode: Episode, val video: Video)
